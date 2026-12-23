@@ -110,7 +110,17 @@ jobs:
       - name: Download sources
         run: |
           cd openwrt
+          # git.kernel.org may answer runners with 403. GitHub serves the identical tarball.
+          mkdir -p dl
+          erofs=erofs-utils-1.8.10.tar.gz
+          curl -fL --retry 5 -o "dl/$erofs" https://github.com/erofs/erofs-utils/archive/refs/tags/v1.8.10.tar.gz
+          echo "$(sed -n 's/^PKG_HASH:=//p' tools/erofs-utils/Makefile)  dl/$erofs" | sha256sum -c
           make download -j8 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/download.log"
+          # make download returns 0 even when a source is missing.
+          if grep 'failed to build' "$GITHUB_WORKSPACE/build-logs/download.log"; then
+            echo '::error::Source download failed'
+            exit 1
+          fi
           df -hT
 
       - name: Prepare patched kernel and compile high-risk packages first
