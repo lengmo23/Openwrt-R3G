@@ -1,13 +1,14 @@
 #!/bin/bash
-# Run every check and report all failures at once. Any failure blocks the firmware upload.
+# Run every check and report all failures at once. Any failure blocks the image upload.
 set -uo pipefail
 cfg="$GITHUB_WORKSPACE/config/lede"
 logs="$GITHUB_WORKSPACE/build-logs"
-out="$GITHUB_WORKSPACE/firmware"
+out="$GITHUB_WORKSPACE/rescue"
 kdir=$(echo build_dir/target-mipsel_*/linux-ramips_mt7621)
 tree=$(echo build_dir/target-mipsel_*/root-ramips)
 bin=bin/targets/ramips/mt7621
 manifest=$(echo $bin/*xiaomi_mi-router-3g.manifest)
+image=$(echo $bin/*xiaomi_mi-router-3g-initramfs-kernel.bin)
 failed=0
 check() {
     local name=$1
@@ -21,42 +22,36 @@ cp "$manifest" "$logs/"
 find "$tree" -printf '%m %s %P %l\n' | sort -k3 > "$logs/rootfs.list"
 
 check 'kernel config' python3 "$cfg/kconfig.py" "$logs/kernel.config" "$logs/kernel-final.config"
-
-module() {
-    test -s "$(echo "$tree"/lib/modules/6.18.*/"$1.ko")" && grep -rqx "$1" "$tree/etc/modules.d"
+switch_module() {
+    test -s "$(echo "$tree"/lib/modules/6.18.*/mt753x.ko)" && grep -rqx mt753x "$tree/etc/modules.d"
 }
-for m in mtkhnat mt753x mt7603e mt76x2e nft_fullcone nft_compat wireguard tun \
-         ipheth rndis_host cdc_ether cdc_ncm xhci-mtk-hcd; do
-    check "module $m" module "$m"
-done
+check 'switch module' switch_module
 
-for f in usr/sbin/{usbmuxd,xtables-nft-multi,trojan-plus,dnsmasq,ubiformat,wpad} \
-         usr/bin/{idevicepair,idevice_id,AdGuardHome,mosdns,xray,sing-box,hysteria,wg,zerotier-one} \
-         sbin/{swconfig,sysupgrade} etc/init.d/usbmuxd; do
-    check "executable $f" test -x "$tree/$f"
-done
-check 'usbmuxd hotplug' test -s "$tree/etc/hotplug.d/usb/40-usbmuxd"
-check 'NAND upgrade' grep -q 'xiaomi,mi-router-3g|' "$tree/lib/upgrade/platform.sh"
-
-# Every package requested in r3g.config must be installed. Other names are build switches.
 packages() {
     local missing
     missing=$(comm -23 \
-        <({ tr ' ' '\n' < "$cfg/required.txt"
-            sed -n 's/^CONFIG_PACKAGE_\(.*\)=y$/\1/p' "$cfg/r3g.config" |
-                grep -vE '_(INCLUDE|Nftables)_|^dnsmasq_full_'; } | sed '/^$/d' | sort -u) \
-        <(awk '{print $1}' "$manifest" | sort -u))
+        <(sed -n 's/^CONFIG_PACKAGE_\(.*\)=y$/\1/p' "$cfg/rescue.config" | sort -u) \
+        <(awk '{print $1}' "$manifest" | sort -u) | grep -vx libustream-openssl)
     test -z "$missing" || { echo "missing from manifest:" $missing; return 1; }
+    grep -q '^libustream-openssl' "$manifest"
 }
 check 'package manifest' packages
+minimal() {
+    ! awk '{print $1}' "$manifest" | grep -vx luci-app-oui | grep -E \
+        '^(luci-app-|kmod-(cfg80211|mac80211|mt76|usb|mediatek-hnat|wireguard)|wpad|hostapd|usbmuxd|libimobiledevice|xray|sing-box|mosdns|adguardhome|hysteria|zerotier|trojan|shadowsocks|ppp$)'
+}
+check 'no Wi-Fi, proxy or USB packages' minimal
+
+for f in sbin/{sysupgrade,swconfig,mtd} usr/sbin/{ubiformat,ubiattach,uhttpd,dropbear,dnsmasq,nft}; do
+    check "executable $f" test -x "$tree/$f"
+done
+check 'NAND upgrade' grep -q 'xiaomi,mi-router-3g|' "$tree/lib/upgrade/platform.sh"
 
 root_hash() { awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"; }
-check 'shadow mode 600' test "$(stat -c %a "$tree/etc/shadow")" = 600
 check 'root credential from secret' root_hash
-no_match() { ! grep -rqE "$1" "$2"; }
-check 'first boot keeps the credential' no_match '/etc/shadow' "$tree/etc/uci-defaults"
+check 'Chinese translation' test -s "$tree/usr/lib/lua/luci/i18n/base.zh-cn.lmo"
+check 'Chinese by default' cmp "$cfg/99-rescue" "$tree/etc/uci-defaults/99-rescue"
 check 'LAN 192.168.5.1' grep -qF '192.168.5.1' "$tree/bin/config_generate"
-check 'strict TCP window' grep -q 'tcp_be_liberal=0' "$tree/etc/sysctl.d/30-mt7621-hnat.conf"
 swconfig_ports() {
     (set +u
      . "$tree/lib/ramips-switch.sh"
@@ -65,16 +60,6 @@ swconfig_ports() {
      test "$ramips_switch_ports" = ' 3:lan 2:lan 1:wan')
 }
 check 'swconfig ports' swconfig_ports
-
-# Both radios come up as open APs on LAN from the stock generator.
-wifi() {
-    local gen="$tree/lib/wifi/mac80211.sh"
-    test ! -e "$tree/etc/config/wireless" &&
-    test "$(grep -c "disabled='0'" "$gen")" = 2 &&
-    grep -q "network='lan'" "$gen" && grep -q 'encryption="none"' "$gen"
-}
-check 'factory Wi-Fi' wifi
-
 firewall() {
     awk '/^[[:space:]]*#/{next}
          {gsub(/[\047\042]/, "")}
@@ -82,32 +67,28 @@ firewall() {
          zone && $2=="name" && $3=="wan"{wan=1}
          wan && $2=="input" && $3=="REJECT"{safe=1}
          $2=="dest_port" && $3~/^(22|80|443)$/{open=1}
-         $2~/^(fullcone6?|flow_offloading(_hw)?)$/ && $3==0{print; n++}
-         END{exit !(safe && !open && n==4)}' "$tree/etc/config/firewall"
+         END{exit !(safe && !open)}' "$tree/etc/config/firewall"
 }
-check 'WAN closed, NAT1 and offload off' firewall
+check 'WAN closed' firewall
 
 dtb="$kdir/image-mt7621_xiaomi_mi-router-3g.dtb"
 nand=/nand@1e003000/partitions
 check 'DTB kernel partition' test "$(fdtget -t x "$dtb" $nand/partition@600000 reg)" = '600000 400000'
 check 'DTB ubi partition' test "$(fdtget -t x "$dtb" $nand/partition@a00000 reg)" = 'a00000 7580000'
-check 'DTB HNAT LAN' test "$(fdtget "$dtb" /hnat@1e100000 mtketh-lan)" = eth0.1
-check 'DTB HNAT WAN' test "$(fdtget "$dtb" /hnat@1e100000 mtketh-wan)" = eth0.2
 
-check 'NAND images' python3 "$cfg/images.py" $bin
+no_flash_image() { ! ls $bin/*xiaomi_mi-router-3g* | grep -E 'sysupgrade|squashfs|kernel1|rootfs0'; }
+check 'RAM image only' no_flash_image
+check 'initramfs image' python3 "$cfg/image.py" "$image" "$RUNNER_TEMP/root.hash"
 
 test "$failed" = 0 || exit 1
 set -e
-# The full initramfs is about 65 MiB. lzma-loader copies itself forward by only 24 MiB
-# and overwrites its own source, so that image cannot boot and is not delivered.
 mkdir "$out"
-cp $bin/*xiaomi_mi-router-3g-squashfs-*.bin "$manifest" "$out/"
-cp "$logs"/{kernel-final.config,resolved.config} "$out/"
+cp "$image" "$manifest" "$logs"/{kernel-final.config,resolved.config} "$out/"
 cd "$out"
 sha256sum -- * > SHA256SUMS
 sha256sum -c SHA256SUMS
 {
-    echo "R3G LEDE $LEDE_REF, commit $GITHUB_SHA, run $GITHUB_RUN_ID"
+    echo "R3G LEDE RAM rescue $LEDE_REF, commit $GITHUB_SHA, run $GITHUB_RUN_ID"
     echo '```'
     stat -c '%n %s bytes' *.bin
     cat SHA256SUMS

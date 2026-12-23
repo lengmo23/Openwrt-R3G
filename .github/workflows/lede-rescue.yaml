@@ -1,21 +1,19 @@
-name: LEDE MT7621 R3G
+name: LEDE MT7621 R3G RAM rescue
 
 on:
   workflow_dispatch:
   push:
-    branches: [experimental/lede-mt7621]
+    branches: [rescue/lede-mt7621-initramfs]
 
 permissions:
   contents: read
 
 concurrency:
-  group: lede-mt7621-${{ github.ref }}
+  group: lede-rescue-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   LEDE_REF: c6e446b1748d505114cf51b7d734ffcb81a0bc18
-  USB_REF: 68f46d5b72031fee03fb43cce1ec09899c4e7dc2
-  EXTRA_REF: 2d75cb64aafb9ccd9ceba424d9aea3021255af83
   TZ: Asia/Shanghai
 
 jobs:
@@ -49,7 +47,7 @@ jobs:
           sudo chown "$(id -u):$(id -g)" /workdir
           df -hT
 
-      - name: Fetch fixed LEDE and pairing recipes
+      - name: Fetch fixed LEDE and feeds
         run: |
           fetch() {
             git init "$1"
@@ -58,23 +56,13 @@ jobs:
             test "$(git -C "$1" rev-parse HEAD)" = "$3"
           }
           fetch /workdir/openwrt coolsnowwolf/lede "$LEDE_REF"
-          fetch /workdir/usb openwrt/packages "$USB_REF"
-          fetch /workdir/extra kenzok8/small-package "$EXTRA_REF"
           ln -s /workdir/openwrt openwrt
           cp config/lede/feeds.conf openwrt/
           cd openwrt
-          cp -a /workdir/extra/{luci-app-socat,trojan-plus} package/
-          # LEDE retains the nft binaries but omits their Kconfig switch.
-          sed -i '/^define Package\/iptables\/config$/a\  config IPTABLES_NFTABLES\n\tbool "Build nftables compatibility tools"\n' package/network/utils/iptables/Makefile
           ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds.log"
           while read -r type name url; do
             test "$(git -C "feeds/$name" rev-parse HEAD)" = "${url##*^}"
           done < feeds.conf
-          for pkg in libs/{libimobiledevice,libimobiledevice-glue,libplist,libtatsu,libusbmuxd} utils/usbmuxd; do
-            rm -rf "feeds/packages/$pkg"
-            cp -a "/workdir/usb/$pkg" "feeds/packages/$pkg"
-          done
-          ./scripts/feeds update -i packages
           ./scripts/feeds install -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/install.log"
 
       - name: Inject initial credential
@@ -113,18 +101,18 @@ jobs:
           make download -j8 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/download.log"
           df -hT
 
-      - name: Prepare patched kernel and compile high-risk packages first
+      - name: Prepare the kernel and check the wired drivers
         run: |
           cd openwrt
           bash "$GITHUB_WORKSPACE"/config/lede/preflight.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/preflight.log"
 
-      - name: Compile firmware
+      - name: Compile RAM image
         run: |
           cd openwrt
           # Capture the actual compiler error in the first attempt; do not restart the whole build.
           make -j"$(nproc)" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-verbose.log"
 
-      - name: Verify kernel, rootfs and NAND images
+      - name: Verify RAM image
         run: |
           cd openwrt
           bash "$GITHUB_WORKSPACE"/config/lede/verify.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/verify.log"
@@ -133,20 +121,20 @@ jobs:
         if: always()
         run: df -hT
 
-      - name: Upload LEDE diagnostics
+      - name: Upload diagnostics
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-LEDE-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: R3G-LEDE-rescue-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: build-logs/
           retention-days: 30
           if-no-files-found: warn
 
-      - name: Upload R3G test firmware (no Release)
+      - name: Upload R3G RAM rescue (no Release)
         if: success()
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-LEDE-test-${{ github.run_id }}
-          path: firmware/
+          name: R3G-LEDE-zh-CN-initramfs-${{ github.run_id }}
+          path: rescue/
           if-no-files-found: error
           retention-days: 14
