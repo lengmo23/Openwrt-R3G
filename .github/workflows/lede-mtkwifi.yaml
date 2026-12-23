@@ -44,11 +44,13 @@ jobs:
           git init -q /workdir/openwrt && cd /workdir/openwrt
           git fetch -q --depth 1 https://github.com/coolsnowwolf/lede.git "$LEDE_REF"
           git checkout -q --detach FETCH_HEAD
-          printf '%s\n' CONFIG_TARGET_ramips=y CONFIG_TARGET_ramips_mt7621=y \
-            CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y \
-            CONFIG_PACKAGE_kmod-mt7603e=y CONFIG_PACKAGE_kmod-mt76x2e=y > .config
+          { printf '%s\n' CONFIG_TARGET_ramips=y CONFIG_TARGET_ramips_mt7621=y \
+              CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y
+            cat "$GITHUB_WORKSPACE/config/lede/mtkwifi/wifi.config"; } > .config
           make defconfig FORCE=1 > "$GITHUB_WORKSPACE/build-logs/defconfig.log" 2>&1
-          grep -E '^CONFIG_PACKAGE_kmod-mt76(03|x2)e=y' .config
+          grep -E 'CONFIG_PACKAGE_kmod-mt76' .config
+          grep -Fx CONFIG_PACKAGE_kmod-mt7603e=y .config
+          grep -Fx CONFIG_PACKAGE_kmod-mt76x2e=y .config
 
       # Kernel tree for this quick check only. The firmware job always builds from scratch.
       - name: Reuse the prepared check kernel
