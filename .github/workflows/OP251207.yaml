@@ -66,6 +66,11 @@ jobs:
           ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
           test "$(git -C feeds/smpackage rev-parse HEAD)" = "$SMALL_PACKAGE_REF"
 
+      - name: Apply optional Full Cone NAT port
+        run: |
+          cd openwrt
+          bash "$GITHUB_WORKSPACE/config/Openwrt/fullcone/apply.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/fullcone-port.log"
+
       - name: Prepare Go variants and install feeds
         run: |
           cd openwrt
@@ -105,7 +110,7 @@ jobs:
           comm -23 <(grep -E '^CONFIG_PACKAGE_.*=y$' "$GITHUB_WORKSPACE/config/Openwrt/OP251207.config" | sort) \
                    <(grep -E '^CONFIG_PACKAGE_.*=y$' .config | sort) | tee "$GITHUB_WORKSPACE/build-logs/unresolved-options.txt"
           grep -Fx 'CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y' .config
-          for pkg in apk-mbedtls luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools; do
+          for pkg in apk-mbedtls luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone; do
             if ! grep -Fx "CONFIG_PACKAGE_$pkg=y" .config; then
               echo "::error::Required migration package not selected: $pkg"
               exit 1
@@ -126,6 +131,7 @@ jobs:
 
       - name: Verify R3G firmware and manifest
         run: |
+          grep -Fx 'CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y' openwrt/build_dir/target-mipsel_24kc_musl/linux-ramips_mt7621/linux-*/.config
           cd openwrt/bin/targets/ramips/mt7621
           shopt -s nullglob
           images=(*xiaomi_mi-router-3g-squashfs-sysupgrade.bin)
@@ -135,7 +141,7 @@ jobs:
           test -s "${images[0]}"
           sha256sum "${images[0]}" | tee "$GITHUB_WORKSPACE/build-logs/sysupgrade.sha256"
           cp "${manifests[0]}" "$GITHUB_WORKSPACE/build-logs/firmware.manifest"
-          for pkg in luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools; do
+          for pkg in luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone; do
             if ! grep -Eq "^${pkg}[[:space:]]" "${manifests[0]}"; then
               echo "::error::Required package missing from firmware: $pkg"
               exit 1
