@@ -1,0 +1,32 @@
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4654,6 +4654,9 @@
+ 	}
+ }
+ 
++BLOCKING_NOTIFIER_HEAD(r3g_fe_reset_chain);
++EXPORT_SYMBOL_GPL(r3g_fe_reset_chain);
++
+ static void mtk_pending_work(struct work_struct *work)
+ {
+ 	struct mtk_eth *eth = container_of(work, struct mtk_eth, pending_work);
+@@ -4663,6 +4666,7 @@
+ 
+ 	rtnl_lock();
+ 	set_bit(MTK_RESETTING, &eth->state);
++	blocking_notifier_call_chain(&r3g_fe_reset_chain, 0, eth);
+ 
+ 	mtk_hw_dump(eth);
+ 
+@@ -4687,7 +4691,10 @@
+ 	if (eth->dev->pins)
+ 		pinctrl_select_state(eth->dev->pins->p,
+ 				     eth->dev->pins->default_state);
+-	mtk_hw_init(eth, true);
++	if (!mtk_hw_init(eth, true) &&
++	    notifier_to_errno(blocking_notifier_call_chain(
++		    &r3g_fe_reset_chain, 1, eth)))
++		dev_warn(eth->dev, "HNAT reset failed, retain software forwarding\n");
+ 
+ 	/* restart DMA and enable IRQs */
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {

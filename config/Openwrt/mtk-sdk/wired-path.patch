@@ -1,0 +1,724 @@
+--- a/hnat_nf_hook.c
++++ b/hnat_nf_hook.c
+@@ -35,12 +35,34 @@
+ #include "hnat.h"
+ 
+ #include "../mtk_eth_soc.h"
+-/* Keep the reset case mandatory. Expose the other compiler errors
+- * even on a tree that lacks the vendor notifier declaration.
+- */
+-#if __has_include("../mtk_eth_reset.h")
+-#include "../mtk_eth_reset.h"
+-#endif
++#include "port.h"
++
++/* Packet-local translation. Do not change net_device_ops or use vendor ABI. */
++struct r3g_path {
++	struct net_device *virt_dev;
++	u32 flags;
++	u16 vlan_id[2], pppoe_sid;
++	__be16 vlan_proto[2];
++	u8 num_vlans;
++	u8 eth_src[ETH_ALEN] __aligned(4);
++	u8 eth_dest[ETH_ALEN] __aligned(4);
++};
++
++static bool r3g_path_ok(const struct net_device *dev, const u8 *dest)
++{
++	struct net_device_path_stack stack = {};
++	const struct net_device *conduit = hnat_priv->eth->netdev[0];
++	bool ok;
++
++	if (!dev || !conduit || !is_valid_ether_addr(dest))
++		return false;
++	rcu_read_lock();
++	ok = !dev_fill_forward_path(dev, dest, &stack) &&
++	     r3g_wired_port(&stack, conduit) &&
++	     stack.path[0].dev == dev;
++	rcu_read_unlock();
++	return ok;
++}
+ 
+ #define do_ge2ext_fast(dev, skb)                                               \
+ 	((IS_LAN_GRP(dev) || IS_WAN(dev) || IS_PPD(dev)) && \
+@@ -452,7 +474,7 @@
+ 
+ 		if (!IS_LAN_GRP(dev) && !IS_WAN(dev) &&
+ 		    !find_extif_from_devname(dev->name) &&
+-		    !dev->netdev_ops->ndo_flow_offload_check)
++		    !dev->netdev_ops->ndo_fill_forward_path)
+ 			break;
+ 
+ 		foe_clear_all_bind_entries();
+@@ -474,10 +496,6 @@
+ 			hnat_priv->g_ppdev = dev_get_by_name(&init_net, hnat_priv->ppd);
+ 		if (IS_WAN(dev) && !hnat_priv->g_wandev)
+ 			hnat_priv->g_wandev = dev_get_by_name(&init_net, hnat_priv->wan);
+-		break;
+-	case MTK_FE_RESET_NAT_DONE:
+-		pr_info("[%s] HNAT driver starts to do warm init !\n", __func__);
+-		hnat_warm_init();
+ 		break;
+ 	default:
+ 		break;
+@@ -969,7 +987,7 @@
+ 	} else if (IS_WAN(state->in)) {
+ 		skb_hnat_iface(skb) = FOE_MAGIC_GE_WAN;
+ 	} else if (!IS_BR(state->in)) {
+-		if (state->in->netdev_ops->ndo_flow_offload_check) {
++		if (state->in->netdev_ops->ndo_fill_forward_path) {
+ 			skb_hnat_iface(skb) = FOE_MAGIC_GE_VIRTUAL;
+ 		} else {
+ 			skb_hnat_iface(skb) = FOE_INVALID;
+@@ -1092,7 +1110,7 @@
+ }
+ 
+ /* Append a tag to hw_path as its innermost one */
+-static int hnat_hw_path_add_vlan(struct flow_offload_hw_path *hw_path,
++static int hnat_hw_path_add_vlan(struct r3g_path *hw_path,
+ 				 __be16 proto, u16 tci)
+ {
+ 	if (hw_path->num_vlans >= ARRAY_SIZE(hw_path->vlan_id))
+@@ -1138,7 +1156,7 @@
+  * tags are malformed or don't fit in @hw_path.
+  */
+ static int hnat_get_vlan_tags(struct sk_buff *skb,
+-			      struct flow_offload_hw_path *hw_path,
++			      struct r3g_path *hw_path,
+ 			      __be16 *encap_proto, int *encap_offset)
+ {
+ 	int parse_depth = VLAN_MAX_DEPTH;
+@@ -1194,7 +1212,7 @@
+ }
+ 
+ static int hnat_get_hdr_protocol(struct sk_buff *skb, u16 *h_offset,
+-				 struct flow_offload_hw_path *hw_path)
++				 struct r3g_path *hw_path)
+ {
+ 	int offset, ret;
+ 	int pulled = 0;
+@@ -1458,14 +1476,6 @@
+ 	return NF_DROP;
+ }
+ 
+-bool is_dev_speed_under(const struct net_device *dev, u32 speed)
+-{
+-	int link_speed = mtk_dev_link_speed(hnat_priv->eth,
+-					   (struct net_device *)dev);
+-
+-	return link_speed > 0 && link_speed <= speed;
+-}
+-
+ static inline bool mtk_tnl_foe_valid(struct sk_buff *skb)
+ {
+ 	struct foe_entry entry = { 0 };
+@@ -1503,7 +1513,6 @@
+ mtk_hnat_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
+ 			     const struct nf_hook_state *state)
+ {
+-	struct flow_offload_hw_path hw_path = { 0 };
+ 
+ 	if (!skb)
+ 		goto drop;
+@@ -1518,8 +1527,6 @@
+ 
+ 	hnat_set_head_frags(state, skb, -1, hnat_set_iif);
+ 
+-	hw_path.dev = skb->dev;
+-	hw_path.virt_dev = skb->dev;
+ 
+ 	if (skb_hnat_tops(skb) &&
+ 	    skb_hnat_is_decap(skb) &&
+@@ -1532,18 +1539,10 @@
+ 		return NF_ACCEPT;
+ 	}
+ 
+-	/*
+-	 * Avoid mistakenly binding of outer IP, ports in SW L2TP decap flow.
+-	 * In pre-routing, if dev is virtual iface, TOPS module is not loaded,
+-	 * and it's L2TP flow, then do not bind.
+-	 */
+-	if (skb_hnat_iface(skb) == FOE_MAGIC_GE_VIRTUAL &&
+-	    skb->dev->netdev_ops->ndo_flow_offload_check &&
+-	    !mtk_tnl_decap_offload) {
+-		skb->dev->netdev_ops->ndo_flow_offload_check(&hw_path);
+-
+-		if (hw_path.flags & BIT(DEV_PATH_TNL))
+-			skb_hnat_alg(skb) = 1;
++	/* No TOPS engine on MT7621. Never bind an unknown outer tunnel. */
++	if (skb_hnat_iface(skb) == FOE_MAGIC_GE_VIRTUAL) {
++		skb_hnat_alg(skb) = 1;
++		return NF_ACCEPT;
+ 	}
+ 
+ 	pre_routing_print(skb, state->in, state->out, __func__);
+@@ -1591,9 +1590,7 @@
+ static int hnat_bridge_flood_check(struct sk_buff *skb,
+ 				    const struct net_device *in)
+ {
+-	struct flow_offload_hw_path hw_path = {};
+ 	struct net_device *br_dev;
+-	u16 vid = 0;
+ 
+ 	if (!netif_is_bridge_port(in))
+ 		return 0;
+@@ -1605,23 +1602,8 @@
+ 		return 0;
+ 
+ 	br_dev = netdev_master_upper_dev_get_rcu((struct net_device *)in);
+-	if (!br_dev || !br_dev->netdev_ops->ndo_flow_offload_check)
+-		return 0;
+-
+-	if (br_vlan_enabled(br_dev)) {
+-		if (skb_vlan_tag_present(skb))
+-			vid = skb_vlan_tag_get_id(skb);
+-		else
+-			br_vlan_get_pvid_rcu(in, &vid);
+-	}
+-
+-	hw_path.dev = br_dev;
+-	/* FDB lookup key only, not a tag to push: num_vlans stays 0 */
+-	hw_path.vlan_id[0] = vid;
+-	hw_path.flags |= BIT(DEV_PATH_ETHERNET);
+-	ether_addr_copy(hw_path.eth_dest, eth_hdr(skb)->h_dest);
+-
+-	if (br_dev->netdev_ops->ndo_flow_offload_check(&hw_path) < 0) {
++	if (!br_dev || br_vlan_enabled(br_dev) || skb_vlan_tag_present(skb) ||
++	    !r3g_path_ok(br_dev, eth_hdr(skb)->h_dest)) {
+ 		skb_hnat_alg(skb) = 1;
+ 
+ 		if (debug_level >= 7)
+@@ -1777,7 +1759,7 @@
+ 
+ static int hnat_ipv6_get_nexthop(struct sk_buff *skb,
+ 				 const struct net_device *out,
+-				 struct flow_offload_hw_path *hw_path)
++				 struct r3g_path *hw_path)
+ {
+ 	const struct in6_addr *ipv6_nexthop;
+ 	struct neighbour *neigh = NULL;
+@@ -1819,7 +1801,7 @@
+ 
+ static int hnat_ipv4_get_nexthop(struct sk_buff *skb,
+ 				 const struct net_device *out,
+-				 struct flow_offload_hw_path *hw_path)
++				 struct r3g_path *hw_path)
+ {
+ 	u32 nexthop;
+ 	struct neighbour *neigh;
+@@ -1884,7 +1866,7 @@
+ }
+ 
+ static int hnat_fill_entry_vlans(struct foe_entry *entry,
+-				 struct flow_offload_hw_path *hw_path)
++				 struct r3g_path *hw_path)
+ {
+ 	u16 *vlan1, *vlan2, *sp_tag;
+ 	unsigned int num_vlans;
+@@ -1915,7 +1897,7 @@
+ }
+ 
+ static struct foe_entry ppe_fill_L2_info(struct foe_entry entry,
+-					 struct flow_offload_hw_path *hw_path)
++					 struct r3g_path *hw_path)
+ {
+ 	switch ((int)entry.bfib1.pkt_type) {
+ 	case L2_BRIDGE:
+@@ -1949,7 +1931,7 @@
+ 	return entry;
+ }
+ 
+-static bool hnat_is_hw_path_bridging(struct flow_offload_hw_path *hw_path)
++static bool hnat_is_hw_path_bridging(struct r3g_path *hw_path)
+ {
+ 	struct net_device *dev = hw_path->virt_dev;
+ 	struct net_device *br_dev;
+@@ -1973,7 +1955,7 @@
+ }
+ 
+ static struct foe_entry ppe_fill_info_blk(struct foe_entry entry,
+-					  struct flow_offload_hw_path *hw_path)
++					  struct r3g_path *hw_path)
+ {
+ 	entry.bfib1.psn = (hw_path->flags & BIT(DEV_PATH_PPPOE)) ? 1 : 0;
+ 	/* after enabled IS_SP_TAG_EN in NETSYS_V3, info1.vpm becomes IS_SP_TAG flag control */
+@@ -2064,11 +2046,11 @@
+  * return negative value for data is still constructing
+  */
+ static inline int hnat_offload_engine_done(struct sk_buff *skb,
+-					   struct flow_offload_hw_path *hw_path)
++					   struct r3g_path *hw_path)
+ {
+ 	struct dst_entry *dst = skb_dst(skb);
+ 
+-	if ((skb_hnat_tops(skb) && !(hw_path->flags & BIT(DEV_PATH_TNL)))) {
++	if (skb_hnat_tops(skb)) {
+ 		if (!tnl_toggle)
+ 			return -1;
+ 
+@@ -2130,17 +2112,6 @@
+ #endif /* defined(CONFIG_MEDIATEK_NETSYS_V3) */
+ }
+ 
+-/*
+- * In the encapsulation flow of certain types of tunnel, the 'struct hnat_desc' in skb headroom
+- * will be overwritten after several skb_push's invoked in different stages of linux network stack,
+- * causing HNAT binding failure. Expand the skb headroom before tunnel encapsulation to prevent it.
+- */
+-static inline void hnat_tnl_skb_expand_head(struct sk_buff *skb, u32 tnl_type)
+-{
+-	if (tnl_type == FLOW_OFFLOAD_TNL_VXLAN)
+-		pskb_expand_head(skb, sizeof(struct hnat_desc), 0, GFP_ATOMIC);
+-}
+-
+ static int hnat_foe_entry_commit(struct foe_entry *foe,
+ 				 struct foe_entry *entry,
+ 				 u32 state)
+@@ -2185,8 +2156,7 @@
+ 	int udp = 0;
+ 	u32 qid;
+ 	struct mtk_mac *mac;
+-	struct flow_offload_hw_path hw_path = { .dev = (struct net_device *) dev,
+-						.virt_dev = (struct net_device *) dev };
++	struct r3g_path hw_path = { .virt_dev = (struct net_device *)dev };
+ 	u16 h_proto = 0;
+ 	u16 h_offset;
+ 
+@@ -2212,10 +2182,9 @@
+ 
+ 	hnat_get_filled_unbind_entry(skb, &entry);
+ 
+-	if (dev->netdev_ops->ndo_flow_offload_check) {
+-		dev->netdev_ops->ndo_flow_offload_check(&hw_path);
+-		dev = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
+-	}
++	if (!skb_mac_header_was_set(skb) ||
++	    !r3g_path_ok(dev, eth_hdr(skb)->h_dest))
++		return -EOPNOTSUPP;
+ 
+ 	if (hw_path.flags & BIT(DEV_PATH_PPPOE)) {
+ 		memcpy(eth.h_dest, hw_path.eth_dest, ETH_ALEN);
+@@ -2403,14 +2372,7 @@
+ 		entry.ipv6_5t_route.pppoe_id = hw_path.pppoe_sid;
+ 	}
+ 
+-	if (IS_HQOS_MODE || (skb->mark & HNAT_QDMA_QUEUE_MASK) >= MAX_PPPQ_QUEUE_NUM)
+-		qid = skb->mark & (HNAT_QDMA_QUEUE_MASK);
+-	else if (IS_PPPQ_MODE && IS_PPPQ_PATH(dev, skb))
+-		qid = (port_id >= 0 && port_id < MTK_DSA_USER_PORT_MAX) ?
+-		      mac->dsa_queue_base + mac->dsa_port_rank[port_id] :
+-		      mac->id;
+-	else
+-		qid = 0;
++	qid = IS_HQOS_MODE ? skb->mark & HNAT_QDMA_QUEUE_MASK : 0;
+ 
+ 	if (IS_IPV4_GRP(&entry))
+ 		entry.ipv4_hnapt.iblk2.qid = qid;
+@@ -2483,13 +2445,12 @@
+ static int skb_to_hnat_info(struct sk_buff *skb,
+ 			    const struct net_device *dev,
+ 			    struct foe_entry *foe,
+-			    struct flow_offload_hw_path *hw_path)
++			    struct r3g_path *hw_path)
+ {
+ 	struct net_device *master_dev = (struct net_device *)dev;
+ 	struct foe_entry entry = { 0 };
+ 	struct hnat_flow_entry *flow_entry;
+ 	struct mtk_mac *mac;
+-	struct tcphdr *tcph;
+ 	struct iphdr *iph;
+ 	struct ipv6hdr *ip6h;
+ 	struct tcpudphdr _ports;
+@@ -2501,7 +2462,6 @@
+ 	int port_id = 0;
+ 	int mape = 0;
+ 	int ret;
+-	u32 payload_len = 0;
+ 	u32 qid = 0;
+ 	u16 h_offset = 0;
+ 	u16 h_proto = 0;
+@@ -2646,8 +2606,7 @@
+ 
+ 			/* DS-Lite WAN->LAN */
+ 			if (IS_IPV4_MAPE(&entry)) {
+-				entry.ipv4_mape.new_sport = ntohs(pptr->src);
+-				entry.ipv4_mape.new_dport = ntohs(pptr->dst);
++				return -EOPNOTSUPP; /* no MAP-E rewrite in V1 */
+ 			} else if (IS_IPV4_HNAPT(&entry)) {
+ 				entry.ipv4_hnapt.new_sport = ntohs(pptr->src);
+ 				entry.ipv4_hnapt.new_dport = ntohs(pptr->dst);
+@@ -2950,11 +2909,9 @@
+ 	/* Fill Layer2 Info.*/
+ 	entry = ppe_fill_L2_info(entry, hw_path);
+ 
+-	if ((skb_hnat_tops(skb) && hw_path->flags & BIT(DEV_PATH_TNL)) ||
+-	    (!skb_hnat_cdrt(skb) && skb_hnat_is_encrypt(skb) &&
+-	    skb_dst(skb) && dst_xfrm(skb_dst(skb)))) {
+-		hnat_foe_entry_commit(foe, &entry, entry.udib1.state);
+-		return 0;
++	if (skb_dst(skb) && dst_xfrm(skb_dst(skb))) {
++		/* Keep transformed traffic on the software path. */
++		return -EOPNOTSUPP;
+ 	}
+ 
+ hnat_entry_bind:
+@@ -3025,40 +2982,7 @@
+ 		return -1;
+ 	}
+ 
+-	if (IS_HQOS_MODE || (skb->mark & HNAT_QDMA_QUEUE_MASK) >= MAX_PPPQ_QUEUE_NUM)
+-		qid = skb->mark & (HNAT_QDMA_QUEUE_MASK);
+-	else if (IS_PPPQ_MODE && IS_PPPQ_PATH(dev, skb))
+-		qid = (port_id >= 0 && port_id < MTK_DSA_USER_PORT_MAX) ?
+-		      mac->dsa_queue_base + mac->dsa_port_rank[port_id] :
+-		      mac->id;
+-	else
+-		qid = 0;
+-
+-	if (IS_PPPQ_MODE && IS_PPPQ_PATH(dev, skb) &&
+-	    port_id >= 0 && qid < MAX_PPPQ_QUEUE_NUM) {
+-		if (h_proto == ETH_P_IP) {
+-			iph = (struct iphdr *)(skb_network_header(skb) + h_offset);
+-			if (iph->protocol == IPPROTO_TCP) {
+-				tcph = (struct tcphdr *)((u8 *)iph + iph->ihl * 4);
+-				payload_len = be16_to_cpu(iph->tot_len) -
+-					      iph->ihl * 4 - __tcp_hdrlen(tcph);
+-				/* Dispatch ACK packets to high priority queue */
+-				if (payload_len == 0 &&
+-				    qid + PPPQ_DSA_QUEUE_NUM < HNAT_QDMA_NUM_QUEUES)
+-					qid += PPPQ_DSA_QUEUE_NUM;
+-			}
+-		} else if (h_proto == ETH_P_IPV6) {
+-			ip6h = (struct ipv6hdr *)(skb_network_header(skb) + h_offset);
+-			if (ip6h->nexthdr == NEXTHDR_TCP) {
+-				tcph = (struct tcphdr *)((u8 *)ip6h + sizeof(struct ipv6hdr));
+-				payload_len = be16_to_cpu(ip6h->payload_len) - __tcp_hdrlen(tcph);
+-				/* Dispatch ACK packets to high priority queue */
+-				if (payload_len == 0 &&
+-				    qid + PPPQ_DSA_QUEUE_NUM < HNAT_QDMA_NUM_QUEUES)
+-					qid += PPPQ_DSA_QUEUE_NUM;
+-			}
+-		}
+-	}
++	qid = IS_HQOS_MODE ? skb->mark & HNAT_QDMA_QUEUE_MASK : 0;
+ 
+ 	if (IS_IPV4_GRP(&entry)) {
+ 		entry.ipv4_hnapt.iblk2.dp = gmac & 0xf;
+@@ -3291,7 +3215,7 @@
+ 	struct ethhdr *eth;
+ 	struct nf_conn *ct;
+ 	enum ip_conntrack_info ctinfo;
+-	struct flow_offload_hw_path hw_path = {};
++	struct r3g_path hw_path = {};
+ 
+ 	if (!skb_hnat_is_hashed(skb) || skb_hnat_ppe(skb) >= CFG_PPE_NUM)
+ 		return NF_ACCEPT;
+@@ -3747,7 +3671,6 @@
+ 	u8 new_dsfield, old_dsfield;
+ 	u16 h_proto, h_offset = 0;
+ 	struct iphdr *inner_iph;
+-	bool relearn;
+ 	void *nh;
+ 	int ret;
+ 
+@@ -3815,14 +3738,7 @@
+ 	if (new_dsfield == old_dsfield && new_inner_dsfield == old_inner_dsfield)
+ 		goto unlock;
+ 
+-	/* re-learn WiFi entry so that TID follows the new DSCP,
+-	 * ECN alone doesn't matter
+-	 */
+-	relearn = iblk2->winfoi &&
+-		  inet_dsfield_to_dscp(new_dsfield) != inet_dsfield_to_dscp(old_dsfield);
+-	if (relearn) {
+-		__entry_delete(entry);
+-	} else {
++	{ /* Wired V1 IB2 has no wireless TID. */
+ 		if (h_proto == ETH_P_IP && IS_IPV6_6RD(entry)) {
+ 			/* 6RD LAN->WAN, 464XLAT WAN->LAN */
+ 			entry->ipv6_6rd.dscp = new_dsfield;
+@@ -3849,11 +3765,6 @@
+ 		pr_info("%s %d update entry idx=%d\n", __func__, __LINE__,
+ 			skb_hnat_entry(skb));
+ 
+-	if (relearn && debug_level >= 2)
+-		pr_info("[%s]: delete entry idx = %d_%d, dscp %d->%d, re-learn TID\n",
+-			__func__, skb_hnat_ppe(skb), skb_hnat_entry(skb),
+-			FIELD_GET(INET_DSCP_MASK, old_dsfield),
+-			FIELD_GET(INET_DSCP_MASK, new_dsfield));
+ 
+ 	/* clear HWNAT cache */
+ 	hnat_cache_clr(skb_hnat_ppe(skb));
+@@ -4153,12 +4064,12 @@
+ static unsigned int mtk_hnat_nf_post_routing(
+ 	struct sk_buff *skb, const struct net_device *out,
+ 	int (*fn)(struct sk_buff *, const struct net_device *,
+-		  struct flow_offload_hw_path *),
++		  struct r3g_path *),
+ 	const char *func)
+ {
+ 	struct ethhdr eth = {0};
+ 	struct foe_entry *entry;
+-	struct flow_offload_hw_path hw_path = { .virt_dev = (struct net_device *)out };
++	struct r3g_path hw_path = { .virt_dev = (struct net_device *)out };
+ 	const struct net_device *arp_dev = out;
+ 	bool is_virt_dev = false;
+ 
+@@ -4185,31 +4096,17 @@
+ 			return 0;
+ 	}
+ 
+-	hw_path.dev = (struct net_device *)out;
+-
+-	if (out->netdev_ops->ndo_flow_offload_check) {
+-		out->netdev_ops->ndo_flow_offload_check(&hw_path);
+-
+-		out = (IS_GMAC1_MODE) ? hw_path.virt_dev : hw_path.dev;
+-		if (hw_path.flags & BIT(DEV_PATH_TNL) && mtk_tnl_encap_offload) {
+-			if (ntohs(skb->protocol) == ETH_P_IP &&
+-			    (ip_hdr(skb)->protocol == IPPROTO_TCP ||
+-			     ip_hdr(skb)->protocol == IPPROTO_UDP)) {
+-				skb_hnat_set_tops(skb, hw_path.tnl_type + 1);
+-				hnat_tnl_skb_expand_head(skb, hw_path.tnl_type);
+-			} else {
+-				skb_hnat_alg(skb) = 1;
+-				return 0;
+-			}
+-		}
+-	}
++	/* Preserve the user port for hnat_dsa_get_port(). Decline virtual
++	 * paths until their encapsulation can be represented on V1.
++	 */
++	if (!dsa_user_dev_check(out) || !r3g_path_ok(out, eth_hdr(skb)->h_dest))
++		return 0;
++	hw_path.virt_dev = (struct net_device *)out;
+ 
+ 	if (!IS_LAN_GRP(out) && !IS_WAN(out) && !IS_EXT(out))
+ 		is_virt_dev = true;
+ 
+-	if (is_virt_dev
+-	    && !(skb_hnat_tops(skb) && skb_hnat_is_encap(skb)
+-		 && (hw_path.flags & BIT(DEV_PATH_TNL))))
++	if (is_virt_dev)
+ 		return 0;
+ 
+ 	if (debug_level >= 7)
+@@ -4250,10 +4147,7 @@
+ 			memcpy(hw_path.eth_dest, eth_hdr(skb)->h_dest, ETH_ALEN);
+ 			memcpy(hw_path.eth_src, eth_hdr(skb)->h_source, ETH_ALEN);
+ 		} else {
+-			if (is_virt_dev && (hw_path.flags & BIT(DEV_PATH_TNL))) {
+-				memset(hw_path.eth_dest, 0, ETH_ALEN);
+-				memset(hw_path.eth_src, 0, ETH_ALEN);
+-			} else if (fn(skb, arp_dev, &hw_path))
++			if (fn(skb, arp_dev, &hw_path))
+ 				break;
+ 		}
+ 		/* skb_hnat_tops(skb) is updated in mtk_tnl_offload() */
+--- a/hnat.h
++++ b/hnat.h
+@@ -1399,22 +1399,10 @@
+ 	 IS_IPV6_HNAPT(x) | IS_IPV6_HNAT(x))
+ #define IS_GMAC1_MODE ((hnat_priv->gmac_num == 1) ? 1 : 0)
+ #define IS_HQOS_MODE (qos_toggle == 1)
+-#define IS_PPPQ_MODE (qos_toggle == 2)		/* Per Port Per Queue */
+ #define IS_HQOS_DL_MODE (IS_HQOS_MODE && qos_dl_toggle)
+ #define IS_HQOS_UL_MODE (IS_HQOS_MODE && qos_ul_toggle)
+ #define HNAT_QDMA_NUM_QUEUES MTK_QDMA_NUM_QUEUES
+ #define HNAT_QDMA_QUEUE_MASK		(HNAT_QDMA_NUM_QUEUES - 1)
+-#define PPPQ_DSA_QUEUE_NUM		READ_ONCE(hnat_priv->eth->dsa_queue_count)
+-#define MAX_PPPQ_QUEUE_NUM		(MTK_MAX_DEVS + 2 * PPPQ_DSA_QUEUE_NUM)
+-#if defined(CONFIG_MEDIATEK_NETSYS_V3)
+-#define IS_PPPQ_PATH(dev, skb)						\
+-	(is_dev_speed_under(dev, SPEED_1000) ||				\
+-	 (FROM_WED(skb) && is_dev_speed_under(dev, SPEED_2500)))
+-#else
+-#define IS_PPPQ_PATH(dev, skb)						\
+-	(dsa_user_dev_check(dev) &&					\
+-	 (is_dev_speed_under(dev, SPEED_1000) || FROM_WED(skb)))
+-#endif
+ 
+ #define es(entry) (entry_state[entry->bfib1.state])
+ #define ei(entry, end) (hnat_priv->foe_etry_num - (int)(end - entry))
+@@ -1460,9 +1448,7 @@
+ 
+ #define HQOS_FLAG(dev, skb, qid)				\
+ 	((IS_HQOS_UL_MODE && IS_WAN(dev)) ||			\
+-	 (IS_HQOS_DL_MODE && IS_LAN_GRP(dev)) ||		\
+-	 (IS_PPPQ_MODE && (IS_PPPQ_PATH(dev, skb) ||		\
+-			   qid >= MAX_PPPQ_QUEUE_NUM)))
++	 (IS_HQOS_DL_MODE && IS_LAN_GRP(dev)))
+ 
+ #define HNAT_GMAC_FP(mac_id)						\
+ 	((IS_GMAC1_MODE || mac_id == MTK_GMAC1_ID) ? NR_GMAC1_PORT :	\
+@@ -1525,7 +1511,6 @@
+ int hnat_write_cache_line(u32 ppe_id, int line, u32 tag, u32 state, u32 *data);
+ int hnat_dump_cache_entry(u32 ppe_id, int hash);
+ int hnat_dump_ppe_entry(u32 ppe_id, u32 hash);
+-bool is_dev_speed_under(const struct net_device *dev, u32 speed);
+ extern int dbg_cpu_reason;
+ extern int debug_level;
+ extern int mcast_mode;
+--- a/hnat_debugfs.c
++++ b/hnat_debugfs.c
+@@ -698,7 +698,6 @@
+ 			"Unbind" : entry->bfib1.state == 2 ?
+ 			"BIND" : entry->bfib1.state == 3 ?
+ 			"FIN" : "Unknown");
+-		pr_info("DR_IDX = %x\n", entry->l2_bridge.iblk2.rxid);
+ 		pr_info("Vlan_Layer = %u, ", entry->bfib1.vlan_layer);
+ 		pr_info("SP_TAG = 0x%04x, New_Vid1 = 0x%x, New_Vid2 = 0x%x\n",
+ 			entry->l2_bridge.sp_tag, entry->l2_bridge.new_vlan1,
+@@ -1174,44 +1173,6 @@
+ 
+ }
+ 
+-static void hnat_vif_acct_update_dev(int ifindex,
+-				     const struct rtnl_link_stats64 *stats64)
+-{
+-	struct net_device *dev;
+-
+-	rcu_read_lock();
+-
+-	dev = dev_get_by_index_rcu(&init_net, ifindex);
+-	if (!dev)
+-		goto out_unlock;
+-
+-	if (dev->netdev_ops->ndo_flow_offload_stats64_add)
+-		dev->netdev_ops->ndo_flow_offload_stats64_add(dev, stats64);
+-out_unlock:
+-	rcu_read_unlock();
+-}
+-
+-static void hnat_vif_acct_update(struct mtk_hnat *h, u32 ppe_id,
+-				 u32 index, u64 bytes, u64 packets)
+-{
+-	struct rtnl_link_stats64 rx_stats = { .rx_packets = packets,
+-					      .rx_bytes = bytes };
+-	struct rtnl_link_stats64 tx_stats = { .tx_packets = packets,
+-					      .tx_bytes = bytes };
+-	struct hnat_accounting *acct;
+-	int iif, oif;
+-
+-	acct = &h->acct[ppe_id][index];
+-	iif = READ_ONCE(acct->iif);
+-	oif = READ_ONCE(acct->oif);
+-
+-	if (iif)
+-		hnat_vif_acct_update_dev(iif, &rx_stats);
+-
+-	if (oif)
+-		hnat_vif_acct_update_dev(oif, &tx_stats);
+-}
+-
+ static int hnat_nf_acct_update(struct mtk_hnat *h, u32 ppe_id,
+ 			       u32 index, u64 bytes, u64 packets)
+ {
+@@ -1317,7 +1278,7 @@
+ 		diff->packets = packets;
+ 	}
+ 
+-	hnat_vif_acct_update(h, ppe_id, index, bytes, packets);
++	/* V1.1 has no per-flow MIB and no virtual-interface offload. */
+ 
+ 	if (hnat_priv->nf_stat_en)
+ 		hnat_nf_acct_update(h, ppe_id, index, bytes, packets);
+@@ -3390,11 +3351,7 @@
+ 				qos_dl_toggle ? "enabled" : "disabled");
+ 		qos_toggle = 1;
+ 	} else if (buf[0] == '2') {
+-		pr_info("Per-port-per-queue mode is going to be enabled!\n");
+-		pr_info("PPPQ use qid 0~14 (scheduler 0).\n");
+-		qos_toggle = 2;
+-		qos_dl_toggle = 1;
+-		qos_ul_toggle = 1;
++		return -EOPNOTSUPP; /* vendor PPPQ ranks unavailable */
+ 	} else if (buf[0] == '3') {
+ 		hnat_qos_toggle_usage();
+ 	} else {
+@@ -3798,12 +3755,7 @@
+ 	if (hash == -1)
+ 		hash = hnat_get_ppe_hash(&entry);
+ 
+-	if ((CFG_PPE_NUM >= 3) && (entry.bfib1.sp == NR_GMAC3_PORT))
+-		ppe_id = 2;
+-	else if ((CFG_PPE_NUM >= 2) && (entry.bfib1.sp == NR_GMAC2_PORT))
+-		ppe_id = 1;
+-	else
+-		ppe_id = 0;
++	ppe_id = 0;
+ 
+ 	foe = &hnat_priv->foe_table_cpu[ppe_id][hash];
+ 	while ((foe->bfib1.state == BIND) && (coll < 4)) {
+--- a/hnat.c
++++ b/hnat.c
+@@ -1738,6 +1738,48 @@
+ 	.func   = mtk_hqos_ptype_cb,
+ };
+ 
++/* The FE owns reset sequencing. This listener never runs while the stock
++ * driver owns PPE, because hnat_probe refuses that configuration.
++ */
++extern struct blocking_notifier_head r3g_fe_reset_chain;
++static bool r3g_restart_hooks;
++
++static int r3g_hnat_reset(struct notifier_block *nb, unsigned long ready, void *data)
++{
++	if (data != hnat_priv->eth)
++		return NOTIFY_DONE;
++
++	if (!ready) {
++		set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
++		set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
++		if (hook_toggle) {
++			r3g_restart_hooks = true;
++			hnat_disable_hook();
++		}
++		del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
++		synchronize_net();
++		return NOTIFY_OK;
++	}
++
++	if (hnat_warm_init() || (r3g_restart_hooks && hnat_enable_hook())) {
++		set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
++		set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
++		return NOTIFY_BAD;
++	}
++	if (!r3g_restart_hooks) {
++		set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
++		set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
++	}
++	r3g_restart_hooks = false;
++	return NOTIFY_OK;
++}
++
++static struct notifier_block r3g_reset_nb = {
++	.notifier_call = r3g_hnat_reset,
++};
++
++static void hnat_remove(struct platform_device *pdev);
++
+ static int hnat_probe(struct platform_device *pdev)
+ {
+ 	int i;
+@@ -1998,7 +2040,11 @@
+ 
+ 	hnat_api_init();
+ 
+-	return 0;
++	r3g_restart_hooks = false;
++	err = blocking_notifier_chain_register(&r3g_fe_reset_chain, &r3g_reset_nb);
++	if (err)
++		hnat_remove(pdev);
++	return err;
+ 
+ err_out:
+ 	for (i = 0; i < CFG_PPE_NUM; i++)
+@@ -2020,6 +2066,7 @@
+ {
+ 	int i;
+ 
++	blocking_notifier_chain_unregister(&r3g_fe_reset_chain, &r3g_reset_nb);
+ 	hnat_api_deinit();
+ 	hnat_roaming_disable();
+ 	hnat_flow_entry_teardown_disable();

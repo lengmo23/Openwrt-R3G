@@ -122,6 +122,7 @@ jobs:
       - name: Build clean R3G toolchain and kernel
         run: |
           cd openwrt
+          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-r3g-reset.patch" target/linux/ramips/patches-6.12/
           for goal in tools/install toolchain/install target/linux/compile; do
             make -j"$(nproc)" "$goal" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/${goal//\//-}.log"
           done

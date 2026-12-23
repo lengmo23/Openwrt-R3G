@@ -71,7 +71,7 @@ int main(void) {
 """
     unit = root / "probe.c"
     unit.write_text(code)
-    flags = ["-std=gnu11", "-Wall", "-Werror", str(unit)]
+    flags = ["-I", str(Path(__file__).resolve().parent), "-std=gnu11", "-Wall", "-Werror", str(unit)]
     subprocess.run(["gcc", *flags, "-o", root / "test"], check=True)
     subprocess.run([root / "test"], check=True)
     print("Host: V1 FOE offsets and DSA, bridge, RX and reset cases passed", flush=True)

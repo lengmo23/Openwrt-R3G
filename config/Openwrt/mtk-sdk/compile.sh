@@ -13,7 +13,7 @@ export PATH="$PWD/staging_dir/host/bin:$(dirname "${compilers[0]}"):$PATH"
 grep -Fx CONFIG_SOC_MT7621=y "$k/.config"
 eth="$k/drivers/net/ethernet/mediatek"
 mkdir "$eth/r3g_check" "$eth/mtk_hnat"
-cp "$src"/{adapter.c,wired.c,cases.h} "$eth/r3g_check/"
+cp "$src"/{adapter.c,wired.c,cases.h,port.h} "$eth/r3g_check/"
 echo 'obj-m := adapter.o' > "$eth/r3g_check/Makefile"
 build=(make -C "$k" ARCH=mips CROSS_COMPILE="${compilers[0]%gcc}" V=1)
 "${build[@]}" M="$eth/r3g_check" modules
@@ -25,6 +25,9 @@ for f in Makefile hnat{,_nf_hook,_debugfs,_mcast,_stag,_api}.c {hnat,hnat_mcast,
     sha256sum "$eth/mtk_hnat/$f"
 done
 patch --batch --forward --fuzz=0 -d "$eth/mtk_hnat" -p1 < "$src/mt7621-v1.patch"
+cp "$src/port.h" "$eth/mtk_hnat/"
+patch --batch --forward --fuzz=0 -d "$eth/mtk_hnat" -p1 < "$src/wired-path.patch"
+grep -w r3g_fe_reset_chain "$k/Module.symvers"
 # External Kbuild only. No change to the kernel config, module installation or images.
 "${build[@]}" -k -j2 M="$eth/mtk_hnat" CONFIG_NET_MEDIATEK_HNAT=m modules
 file "$eth/mtk_hnat/mtkhnat.ko"

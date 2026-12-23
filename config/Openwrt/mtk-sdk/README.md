@@ -116,3 +116,20 @@ still mandatory. Conditional header inclusion lets the compiler report
 missing event and path interfaces together without inventing an event ID.
 Never install the experimental objects. Real integration still needs
 a synchronized reset contract and packet path conversion.
+
+## Linux 6.12 wired path and reset experiment after 51361475422
+
+The SDK module and adapter now share port.h. The module translates
+dev_fill_forward_path results under RCU and accepts direct wired DSA
+egress. Bridge FDB checks require a known untagged LAN destination.
+Other virtual paths, MAP-E port rewrite and unsupported tunnel traffic
+must stay in software. No vendor net_device_ops slots are added.
+Mark-based HQoS remains. Per-port queue mode returns EOPNOTSUPP because
+the native MAC has no vendor queue ranks. V1.1 lacks per-flow MIBs.
+
+The experimental kernel publishes a blocking FE reset notification under
+RTNL before reset and after successful hardware reinitialization, before
+DMA restart. The SDK listener quiesces hooks and invokes warm init.
+The stock PPE ownership veto remains mandatory. No SDK probe, datapath
+or reset sequence has been validated on hardware. Do not deploy this
+kernel or its modules. RX metadata transfer is still a separate test.
