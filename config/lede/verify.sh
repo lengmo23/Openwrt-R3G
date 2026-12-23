@@ -3,18 +3,14 @@ set -euo pipefail
 logs="$GITHUB_WORKSPACE/build-logs"
 out="$GITHUB_WORKSPACE/firmware"
 mkdir "$out"
-cp build_dir/target-mipsel_*/linux-ramips_mt7621/linux-6.18*/.config "$logs/kernel.config"
-for option in SWCONFIG=y NET_MT7621_VENDOR=y NET_MEDIATEK_DBG=y NET_MEDIATEK_HNAT=m; do
-    grep -Fx "CONFIG_$option" "$logs/kernel.config"
-done
-for option in NET_MEDIATEK_SOC NET_DSA; do
-    grep -Fx "# CONFIG_$option is not set" "$logs/kernel.config"
-done
+cmp "$logs/kernel.config" build_dir/target-mipsel_*/linux-ramips_mt7621/linux-6.18*/.config
 root=(build_dir/target-mipsel_*/root-ramips)
 tree=$root
 test -s "$tree"/lib/modules/*/mtkhnat.ko*
 test -x "$tree/usr/sbin/usbmuxd"
 test -x "$tree/usr/bin/idevicepair"
+test -x "$tree/usr/sbin/xtables-nft-multi"
+test -x "$tree/usr/sbin/trojan-plus"
 test -x "$tree/etc/init.d/usbmuxd"
 test -s "$tree/etc/hotplug.d/usb/40-usbmuxd"
 test "$(stat -c %a "$tree/etc/shadow")" = 600

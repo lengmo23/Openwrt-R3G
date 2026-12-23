@@ -6,7 +6,9 @@
 
 同一官方提交提供 libtatsu 1.0.5、libplist 2.7.0、libimobiledevice-glue 1.3.2 和 libusbmuxd 2.1.1。libimobiledevice-utils 依赖 libtatsu，后者使用 libplist 和 LEDE 的 libcurl。构建前检查这些依赖是否已选中。
 
-AdGuardHome 单独选择主程序和 LuCI。socat 命令行不含 LuCI 管理页。当前 feeds 没有 trojan-plus。iptables 和 ip6tables 为 legacy 版本，不能代替两个 nft 前端，firewall4 独立使用 nftables。
+AdGuardHome 的 LuCI 配方直接依赖主程序。HTTPS 统一用 luci-ssl-openssl，避免两个 libustream 后端争用同一文件。仅从 kenzok8/small-package 的 2d75cb64aafb9ccd9ceba424d9aea3021255af83 引入 luci-app-socat 和 trojan-plus。LEDE 的 Boost 1.81 提供 boost-system。为 LEDE 自带的 iptables 1.8.7 补回 IPTABLES_NFTABLES 开关，添加两个带 -nft 后缀的命令和 kmod-nft-compat，保留原有命令。firewall4 独立使用 nftables。
+
+CI 检查 defconfig、缺失依赖和 TLS 冲突，再下载源码、准备内核并核对实际配置和 HNAT 模块。先应用 firewall4、iptables 补丁并交叉编译配对组件、iptables 和 trojan-plus，通过后在同一个工作目录继续 world。未通过预检的任务不上传固件。
 
 ## 硬件和网络
 

@@ -15,6 +15,7 @@ concurrency:
 env:
   LEDE_REF: c6e446b1748d505114cf51b7d734ffcb81a0bc18
   USB_REF: 68f46d5b72031fee03fb43cce1ec09899c4e7dc2
+  EXTRA_REF: 2d75cb64aafb9ccd9ceba424d9aea3021255af83
   TZ: Asia/Shanghai
 
 jobs:
@@ -58,9 +59,13 @@ jobs:
           }
           fetch /workdir/openwrt coolsnowwolf/lede "$LEDE_REF"
           fetch /workdir/usb openwrt/packages "$USB_REF"
+          fetch /workdir/extra kenzok8/small-package "$EXTRA_REF"
           ln -s /workdir/openwrt openwrt
           cp config/lede/feeds.conf openwrt/
           cd openwrt
+          cp -a /workdir/extra/{luci-app-socat,trojan-plus} package/
+          # LEDE retains the nft binaries but omits their Kconfig switch.
+          sed -i '/^define Package\/iptables\/config$/a\  config IPTABLES_NFTABLES\n\tbool "Build nftables compatibility tools"\n' package/network/utils/iptables/Makefile
           ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds.log"
           while read -r type name url; do
             test "$(git -C "feeds/$name" rev-parse HEAD)" = "${url##*^}"
@@ -107,6 +112,11 @@ jobs:
           cd openwrt
           make download -j8 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/download.log"
           df -hT
+
+      - name: Prepare patched kernel and compile high-risk packages first
+        run: |
+          cd openwrt
+          bash "$GITHUB_WORKSPACE"/config/lede/preflight.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/preflight.log"
 
       - name: Compile firmware
         run: |

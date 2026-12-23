@@ -15,11 +15,29 @@ sed -i 's/tcp_be_liberal=1/tcp_be_liberal=0/' "$board/etc/sysctl.d/30-mt7621-hna
 # Keep subsequent patch context aligned with the initial firewall4 patch.
 sed -Ei 's/(option[[:space:]]+(fullcone|flow_offloading|flow_offloading_hw)[[:space:]]+)1$/\10/' package/network/config/firewall4/patches/*.patch
 cp "$cfg/r3g.config" .config
-make defconfig
+make defconfig 2>&1 | tee "$logs/defconfig.log"
 cp .config "$logs/resolved.config"
 comm -23 <(grep '^CONFIG_PACKAGE_.*=y$' "$cfg/r3g.config" | sort) \
          <(sort .config) | tee "$logs/unresolved.txt"
+test ! -s "$logs/unresolved.txt"
+grep -Fx 'CONFIG_IPTABLES_NFTABLES=y' .config
+grep -Fx 'CONFIG_PACKAGE_libustream-openssl=y' .config
+if grep -E '^CONFIG_PACKAGE_libustream-(mbedtls|wolfssl)=y' .config; then
+    echo '::error::Conflicting libustream TLS backends'
+    exit 1
+fi
 for pkg in $(cat "$cfg/required.txt"); do
     grep -Fx "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Missing $pkg"; exit 1; }
 done
 grep -Fx 'CONFIG_PACKAGE_libcurl=y' .config
+# Match missing dependencies to selected recipes, including transitive packages.
+awk '
+    FILENAME == ".config" && /^CONFIG_PACKAGE_.*=y$/ { selected[substr($0,16,length($0)-17)]=1 }
+    /^Source-Makefile: / { recipe=$2 }
+    /^Package: / && ($2 in selected) { active[recipe]=1 }
+    /^WARNING: Makefile / && /dependency on .*which does not exist/ {
+        gsub(/\047/, "", $3)
+        if ($3 in active) { print "::error::" $0; bad=1 }
+    }
+    END { exit bad }
+' .config tmp/.packageinfo "$logs/defconfig.log"
