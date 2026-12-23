@@ -53,8 +53,16 @@ check 'package manifest' packages
 root_hash() { awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"; }
 check 'shadow mode 600' test "$(stat -c %a "$tree/etc/shadow")" = 600
 check 'root credential from secret' root_hash
-no_match() { ! grep -rqE "$1" "$2"; }
-check 'first boot keeps the credential' no_match '/etc/shadow' "$tree/etc/uci-defaults"
+# base-files ships two scripts that can write shadow. 10_migrate-shadow acts only when passwd
+# holds a hash, 50-root-passwd only when board.d declares a password. Nothing else may touch it.
+keeps_credential() {
+    local writers
+    writers=$(grep -rlE '/etc/shadow|passwd +root|chpasswd' "$tree/etc/uci-defaults" |
+        grep -vE '/(10_migrate-shadow|50-root-passwd)$')
+    test -z "$writers" || { echo "writes shadow:" $writers; return 1; }
+    grep -q '^root:x:' "$tree/etc/passwd" && ! grep -rq 'ucidef_set_root_password' "$tree/etc/board.d"
+}
+check 'first boot keeps the credential' keeps_credential
 check 'LAN 192.168.5.1' grep -qF '192.168.5.1' "$tree/bin/config_generate"
 check 'strict TCP window' grep -q 'tcp_be_liberal=0' "$tree/etc/sysctl.d/30-mt7621-hnat.conf"
 swconfig_ports() {
