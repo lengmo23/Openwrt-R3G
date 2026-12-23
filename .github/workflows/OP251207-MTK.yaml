@@ -1,0 +1,30 @@
+name: R3G MTK SDK compatibility preflight
+on:
+  push:
+    branches: [experimental/mtk-sdk]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: mtk-sdk-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check pinned SDK against R3G target
+        shell: bash
+        run: |
+          mkdir -p build-logs
+          python3 config/Openwrt/mtk-sdk/preflight.py 2>&1 | tee build-logs/mtk-preflight.log
+      - name: Upload compatibility diagnostics (not firmware)
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: R3G-MTK-preflight-${{ github.run_id }}
+          path: build-logs/
+          retention-days: 30
