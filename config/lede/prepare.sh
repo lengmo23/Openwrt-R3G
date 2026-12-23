@@ -22,3 +22,4 @@ comm -23 <(grep '^CONFIG_PACKAGE_.*=y$' "$cfg/r3g.config" | sort) \
 for pkg in $(cat "$cfg/required.txt"); do
     grep -Fx "CONFIG_PACKAGE_$pkg=y" .config || { echo "::error::Missing $pkg"; exit 1; }
 done
+grep -Fx 'CONFIG_PACKAGE_libcurl=y' .config

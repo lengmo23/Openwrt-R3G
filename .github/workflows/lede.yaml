@@ -65,7 +65,7 @@ jobs:
           while read -r type name url; do
             test "$(git -C "feeds/$name" rev-parse HEAD)" = "${url##*^}"
           done < feeds.conf
-          for pkg in libs/{libimobiledevice,libimobiledevice-glue,libplist,libusbmuxd} utils/usbmuxd; do
+          for pkg in libs/{libimobiledevice,libimobiledevice-glue,libplist,libtatsu,libusbmuxd} utils/usbmuxd; do
             rm -rf "feeds/packages/$pkg"
             cp -a "/workdir/usb/$pkg" "feeds/packages/$pkg"
           done

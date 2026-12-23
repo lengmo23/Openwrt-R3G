@@ -4,6 +4,10 @@
 
 [LEDE 源码](https://github.com/coolsnowwolf/lede/tree/c6e446b1748d505114cf51b7d734ffcb81a0bc18) 使用 Linux 6.18。四个 feed 见 feeds.conf。为保留 iPhone 配对和 USB 热插拔，替换为 openwrt/packages 68f46d5b72031fee03fb43cce1ec09899c4e7dc2 的 usbmuxd、libimobiledevice、glue、libusbmuxd、libplist。Android 和 iPhone 接入后手动配置 DHCP WAN。required.txt 列出强制要求，另查 unresolved.txt 与 manifest 核对其他包，尤其是 luci-app-socat、trojan-plus 及代理选项。
 
+同一官方提交提供 libtatsu 1.0.5、libplist 2.7.0、libimobiledevice-glue 1.3.2 和 libusbmuxd 2.1.1。libimobiledevice-utils 依赖 libtatsu，后者使用 libplist 和 LEDE 的 libcurl。构建前检查这些依赖是否已选中。
+
+AdGuardHome 单独选择主程序和 LuCI。socat 命令行不含 LuCI 管理页。当前 feeds 没有 trojan-plus。iptables 和 ip6tables 为 legacy 版本，不能代替两个 nft 前端，firewall4 独立使用 nftables。
+
 ## 硬件和网络
 
 仅 ramips/mt7621 的 xiaomi_mi-router-3g。ramips-switch.sh 和 02_network 将 LAN1、LAN2 接到 3、2，WAN 接到 1，CPU 为 6t@eth0。DTS 的 HNAT 接口为 eth0.1 和 eth0.2。mt76 使用 factory 偏移 0 和 0x8000。保留 NAND 128 MiB 原布局，kernel_stock 位于 0x200000，kernel 位于 0x600000，各 4 MiB，UBI 从 0xa00000 开始，长度 0x7580000。上游 nand 模板继承 dsa-migration 兼容提示，保持原有检查。不要跨拓扑保留配置或强刷。
