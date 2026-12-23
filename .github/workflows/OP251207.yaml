@@ -58,6 +58,31 @@ jobs:
           git -C openwrt log -1 --format=fuller | tee "$GITHUB_WORKSPACE/build-logs/source.log"
           ln -s /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
+      - name: Inject initial credential
+        env:
+          R3G_INITIAL_PASSWORD: ${{ secrets.R3G_PASSWORD }}
+        run: |
+          cd openwrt
+          umask 077
+          python3 - <<'PY'
+          import os, pathlib, subprocess, re
+          secret = os.environ.pop("R3G_INITIAL_PASSWORD")
+          if not secret or "\n" in secret or "\r" in secret:
+              raise SystemExit("Set R3G_PASSWORD in Actions secrets and rerun")
+          def encode(*args):
+              return subprocess.check_output(["openssl","passwd","-6","-stdin",*args],
+                                             input=secret+"\n",text=True).strip()
+          digest = encode()
+          assert re.fullmatch(r"\$6\$[./a-zA-Z0-9]{1,16}\$[./a-zA-Z0-9]{86}", digest)
+          assert encode("-salt",digest.split("$")[2]) == digest
+          print("::add-mask::"+digest)
+          p = pathlib.Path("package/base-files/files/etc/shadow")
+          updated, count = re.subn("^root::", "root:" + digest + ":", p.read_text(), flags=re.M)
+          assert count == 1
+          p.write_text(updated)
+          (pathlib.Path(os.environ["RUNNER_TEMP"])/"root.hash").write_text(digest+"\n")
+          PY
+
       - name: Pin third-party feed and update
         run: |
           cd openwrt
@@ -110,7 +135,7 @@ jobs:
           comm -23 <(grep -E '^CONFIG_PACKAGE_.*=y$' "$GITHUB_WORKSPACE/config/Openwrt/OP251207.config" | sort) \
                    <(grep -E '^CONFIG_PACKAGE_.*=y$' .config | sort) | tee "$GITHUB_WORKSPACE/build-logs/unresolved-options.txt"
           grep -Fx 'CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y' .config
-          for pkg in apk-mbedtls luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone; do
+          for pkg in apk-mbedtls luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone kmod-mt7603 kmod-mt76x2; do
             if ! grep -Fx "CONFIG_PACKAGE_$pkg=y" .config; then
               echo "::error::Required migration package not selected: $pkg"
               exit 1
@@ -131,6 +156,16 @@ jobs:
 
       - name: Verify R3G firmware and manifest
         run: |
+          root=(openwrt/build_dir/target-mipsel_*/root-ramips)
+          tree="${root[0]}"
+          test -s "$tree/etc/shadow"
+          test "$(stat -c %a "$tree/etc/shadow")" = 600
+          awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"
+          cmp config/Openwrt/OP251207-defaults.sh "$tree/etc/uci-defaults/99-r3g-defaults"
+          awk '{gsub(/[\047\042]/, "")} /^config /{zone=($2=="zone"); wan=0}
+               zone && $2=="name" && $3=="wan"{wan=1}
+               wan && $2=="input" && $3=="REJECT"{safe=1}
+               END{exit !safe}' "$tree/etc/config/firewall"
           grep -Fx 'CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y' openwrt/build_dir/target-mipsel_24kc_musl/linux-ramips_mt7621/linux-*/.config
           cd openwrt/bin/targets/ramips/mt7621
           shopt -s nullglob
@@ -141,7 +176,7 @@ jobs:
           test -s "${images[0]}"
           sha256sum "${images[0]}" | tee "$GITHUB_WORKSPACE/build-logs/sysupgrade.sha256"
           cp "${manifests[0]}" "$GITHUB_WORKSPACE/build-logs/firmware.manifest"
-          for pkg in luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone; do
+          for pkg in luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone kmod-mt7603 kmod-mt76x2; do
             if ! grep -Eq "^${pkg}[[:space:]]" "${manifests[0]}"; then
               echo "::error::Required package missing from firmware: $pkg"
               exit 1
