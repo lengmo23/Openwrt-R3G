@@ -157,3 +157,30 @@ The counts can include clones and cannot authorize binding or establish
 firewall compatibility. Untagged hardware metadata, GRO behavior and
 reset races still require hardware testing. Future binding requires
 explicit firewall authorization, revocation, and exclusive PPE ownership.
+
+## Native flow lifetime audit
+
+Run 51390384864 linked adapter, mtkhnat and r3g_watch for MIPS32r2.
+It exported the RX epoch, user count and blocking reset chain. No
+runtime events were observed on a router.
+
+The next diagnostic adds r3g_lifecycle.ko. Under the native flow mutex,
+a passive event follows successful IPv4 TCP/UDP installation for one
+MTK DSA port. The event excludes Wi-Fi, VLAN and PPPoE actions. Revoke
+precedes native removal. Classifier events may originate from tc as
+well as nftables and cannot independently authorize SDK forwarding.
+
+The listener checks the two IPv4 tuples against the SDK V1.1 layout.
+No pointers survive the callback. A bounded cookie table rejects
+duplicates and collisions. Link changes invalidate the generation,
+retaining its reset bit. Reset and module removal flush all slots.
+No packet is redirected and no SDK table is programmed. The diagnostic
+does not assert that a hardware bind happened. Only build logs ship.
+
+Before switching ownership, use isolated R3G hardware to verify the
+ingress port, direction, postrouting NAT tuples, cookie revocation on
+firewall reload, link changes, reset under load and module unload.
+Check blocked flows stay blocked and counters balance across all events.
+The observer counters alone cannot correlate packets to authorized flows.
+A production handoff still needs explicit rule provenance, exclusive
+PPE initialization and tested failure recovery.

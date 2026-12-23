@@ -1,0 +1,60 @@
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -12,6 +12,13 @@
+ #include <net/dsa.h>
+ #include "mtk_eth_soc.h"
+ #include "mtk_wed.h"
++#include "r3g_audit.h"
++
++/* Synchronous read-only notifications under mtk_flow_offload_mutex.
++ * No callback owns entry memory or influences the offload result.
++ */
++ATOMIC_NOTIFIER_HEAD(r3g_flow_events);
++EXPORT_SYMBOL_GPL(r3g_flow_events);
+ 
+ struct mtk_flow_data {
+ 	struct ethhdr eth;
+@@ -269,6 +276,7 @@
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
+ 	struct net_device *idev = NULL, *odev = NULL;
++	u32 epoch = atomic_read(&r3g_rx_epoch);
+ 	struct flow_action_entry *act;
+ 	struct mtk_flow_data data = {};
+ 	struct mtk_foe_entry foe;
+@@ -506,6 +514,23 @@
+ 	if (err < 0)
+ 		goto clear;
+ 
++	if (eth->soc->offload_version == 1 && eth->soc->ppe_num == 1 &&
++	    ppe_index == 0 && wed_index < 0 && odev &&
++	    offload_type == MTK_PPE_PKT_TYPE_IPV4_HNAPT &&
++	    (l4proto == IPPROTO_TCP || l4proto == IPPROTO_UDP) &&
++	    !data.vlan.num && !data.pppoe.num) {
++		struct net_device *master = odev;
++		struct r3g_flow_event ev = {
++			.cookie = f->cookie,
++			.epoch = epoch,
++			.port = mtk_flow_get_dsa_port(&master),
++			.foe = &foe,
++		};
++
++		if (master == eth->netdev[0] && ev.port >= 1 && ev.port <= 3)
++			atomic_notifier_call_chain(&r3g_flow_events, R3G_ADD, &ev);
++	}
++
+ 	return 0;
+ 
+ clear:
+@@ -527,6 +552,11 @@
+ 	if (!entry)
+ 		return -ENOENT;
+ 
++	if (eth->soc->offload_version == 1 && eth->soc->ppe_num == 1) {
++		struct r3g_flow_event ev = { .cookie = f->cookie };
++
++		atomic_notifier_call_chain(&r3g_flow_events, R3G_REVOKE, &ev);
++	}
+ 	mtk_foe_entry_clear(eth->ppe[entry->ppe_index], entry);
+ 	rhashtable_remove_fast(&eth->flow_table, &entry->node,
+ 			       mtk_flow_ht_params);

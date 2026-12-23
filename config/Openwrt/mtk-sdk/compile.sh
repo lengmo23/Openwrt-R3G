@@ -25,8 +25,8 @@ for f in Makefile hnat{,_nf_hook,_debugfs,_mcast,_stag,_api}.c {hnat,hnat_mcast,
     sha256sum "$eth/mtk_hnat/$f"
 done
 patch --batch --forward --fuzz=0 -d "$eth/mtk_hnat" -p1 < "$src/mt7621-v1.patch"
-cp "$src"/{port.h,rx_policy.h,r3g_watch.c} "$eth/mtk_hnat/"
-printf '\nobj-m += r3g_watch.o\n' >> "$eth/mtk_hnat/Makefile"
+cp "$src"/{port.h,rx_policy.h,r3g_watch.c,lifecycle.h,r3g_lifecycle.c} "$eth/mtk_hnat/"
+printf '\nobj-m += r3g_watch.o r3g_lifecycle.o\n' >> "$eth/mtk_hnat/Makefile"
 for flag in SKB_EXTENSIONS NET_DSA NET_DSA_TAG_MTK; do
     grep -Fx "CONFIG_$flag=y" "$k/.config"
 done
@@ -46,3 +46,16 @@ file "$eth/mtk_hnat/r3g_watch.ko"
 for sym in r3g_rx_users r3g_rx_epoch dev_fill_forward_path nf_register_net_hook; do
     grep -w "$sym" "$GITHUB_WORKSPACE/build-logs/watch-symbols.log"
 done
+
+life="$eth/mtk_hnat/r3g_lifecycle.ko"
+test -s "$life"
+file "$life"
+symbols="$GITHUB_WORKSPACE/build-logs/lifecycle-symbols.log"
+"${compilers[0]%gcc}nm" -u "$life" | tee "$symbols"
+for sym in r3g_rx_epoch r3g_flow_events r3g_fe_reset_chain register_netdevice_notifier unregister_netdevice_notifier; do
+    grep -w "$sym" "$symbols"
+done
+if grep -E 'mtk_foe_entry_(commit|clear)|mtk_ppe_(start|stop)|mtk_flow_offload_cmd' "$symbols"; then
+    echo "Unexpected PPE writer in passive observer" >&2
+    exit 1
+fi

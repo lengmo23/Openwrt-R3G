@@ -37,7 +37,7 @@ struct net_device { int dummy; };
 #define RX_DMA_GET_SPORT(x) (((x) >> 19) & 7)
 #define RX_DMA_SPECIAL_TAG (1U << 22)
 """
-    for name in ("wired.c", "rx_policy.h", "cases.h"):
+    for name in ("wired.c", "rx_policy.h", "lifecycle.h", "cases.h"):
         code += Path(__file__).with_name(name).read_text()
     code += """
 _Static_assert(MAX_PPE_NUM == 1 && sizeof(struct foe_entry) == 80, "NETSYS V1");
@@ -74,6 +74,17 @@ int main(void) {
                 r3g_candidate(3, 3, in, out) ||
                 r3g_candidate(2, 4, in, out)) return 18;
         }
+    struct r3g_slot slot = {0};
+    if (!r3g_record(&slot, 11, 2, 2, 1) ||
+        r3g_record(&slot, 11, 2, 2, 1) ||
+        r3g_record(&slot, 12, 2, 2, 2) ||
+        r3g_forget(&slot, 12) || !slot.live ||
+        !r3g_forget(&slot, 11) || r3g_forget(&slot, 11)) return 19;
+    if (r3g_record(&slot, 11, 2, 4, 1) ||
+        r3g_record(&slot, 11, 3, 3, 1) ||
+        r3g_record(&slot, 11, 4, 4, 0) ||
+        r3g_record(&slot, 11, 4, 4, 4) ||
+        !r3g_record(&slot, 11, 4, 4, 3)) return 20;
     struct net_device bridge = {0};
     return r3g_cases(&bridge, &user, &mac);
 }
@@ -83,4 +94,4 @@ int main(void) {
     flags = ["-I", str(Path(__file__).resolve().parent), "-std=gnu11", "-Wall", "-Werror", str(unit)]
     subprocess.run(["gcc", *flags, "-o", root / "test"], check=True)
     subprocess.run([root / "test"], check=True)
-    print("Host: V1 FOE offsets and DSA, bridge, RX and reset cases passed", flush=True)
+    print("Host: V1 FOE offsets and DSA, bridge, RX, reset and flow lifecycle cases passed", flush=True)
