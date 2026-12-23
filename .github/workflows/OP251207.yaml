@@ -135,7 +135,7 @@ jobs:
           comm -23 <(grep -E '^CONFIG_PACKAGE_.*=y$' "$GITHUB_WORKSPACE/config/Openwrt/OP251207.config" | sort) \
                    <(grep -E '^CONFIG_PACKAGE_.*=y$' .config | sort) | tee "$GITHUB_WORKSPACE/build-logs/unresolved-options.txt"
           grep -Fx 'CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y' .config
-          for pkg in apk-mbedtls luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone kmod-mt7603 kmod-mt76x2; do
+          for pkg in apk-mbedtls luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone kmod-mt7603 kmod-mt76x2 kmod-usb-net-ipheth usbmuxd libimobiledevice libimobiledevice-utils libusbmuxd libplist; do
             if ! grep -Fx "CONFIG_PACKAGE_$pkg=y" .config; then
               echo "::error::Required migration package not selected: $pkg"
               exit 1
@@ -159,6 +159,10 @@ jobs:
           root=(openwrt/build_dir/target-mipsel_*/root-ramips)
           tree="${root[0]}"
           test -s "$tree/etc/shadow"
+          test -x "$tree/usr/sbin/usbmuxd"
+          test -x "$tree/usr/bin/idevicepair"
+          test -x "$tree/etc/init.d/usbmuxd"
+          test -s "$tree/etc/hotplug.d/usb/40-usbmuxd"
           test "$(stat -c %a "$tree/etc/shadow")" = 600
           awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"
           cmp config/Openwrt/OP251207-defaults.sh "$tree/etc/uci-defaults/99-r3g-defaults"
@@ -176,7 +180,7 @@ jobs:
           test -s "${images[0]}"
           sha256sum "${images[0]}" | tee "$GITHUB_WORKSPACE/build-logs/sysupgrade.sha256"
           cp "${manifests[0]}" "$GITHUB_WORKSPACE/build-logs/firmware.manifest"
-          for pkg in luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone kmod-mt7603 kmod-mt76x2; do
+          for pkg in luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone kmod-mt7603 kmod-mt76x2 kmod-usb-net-ipheth usbmuxd libimobiledevice libimobiledevice-utils libusbmuxd libplist; do
             if ! grep -Eq "^${pkg}[[:space:]]" "${manifests[0]}"; then
               echo "::error::Required package missing from firmware: $pkg"
               exit 1
