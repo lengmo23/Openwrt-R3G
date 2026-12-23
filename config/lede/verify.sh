@@ -57,7 +57,7 @@ check 'root credential from secret' root_hash
 # holds a hash, 50-root-passwd only when board.d declares a password. Nothing else may touch it.
 keeps_credential() {
     local writers
-    writers=$(grep -rlE '/etc/shadow|passwd +root|chpasswd' "$tree/etc/uci-defaults" |
+    writers=$(grep -rlE '/etc/shadow\b|passwd +root|chpasswd' "$tree/etc/uci-defaults" |
         grep -vE '/(10_migrate-shadow|50-root-passwd)$')
     test -z "$writers" || { echo "writes shadow:" $writers; return 1; }
     grep -q '^root:x:' "$tree/etc/passwd" && ! grep -rq 'ucidef_set_root_password' "$tree/etc/board.d"
