@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: op251207-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   OPENWRT_TAG: v25.12.7
@@ -73,12 +73,15 @@ jobs:
           # Keep its pinned Xray, AdGuardHome, and sing-box recipes.
           grep -E '^GO_VERSION_(MAJOR_MINOR|PATCH)' feeds/packages/lang/golang/golang1.27/Makefile
           grep -E '^PKG_(VERSION|BUILD_DEPENDS)' feeds/packages/net/{xray-core,adguardhome,sing-box}/Makefile
-          # Use official 1.27 toolchain for the missing third-party Hysteria package.
-          if [ -f feeds/smpackage/hysteria/Makefile ]; then
-            sed -i 's/^PKG_BUILD_DEPENDS:=golang\/host$/PKG_BUILD_DEPENDS:=golang1.27\/host/' feeds/smpackage/hysteria/Makefile
-            rm -rf feeds/smpackage.tmp
-            ./scripts/feeds update -i smpackage
-          fi
+          # Pin the Go toolchain for third-party releases whose go.mod requires 1.27.
+          for pkg in hysteria v2dat; do
+            recipe="feeds/smpackage/$pkg/Makefile"
+            test -f "$recipe"
+            sed -i 's/^PKG_BUILD_DEPENDS:=golang\/host$/PKG_BUILD_DEPENDS:=golang1.27\/host/' "$recipe"
+            grep -Fx 'PKG_BUILD_DEPENDS:=golang1.27/host' "$recipe"
+          done
+          rm -rf feeds/smpackage.tmp
+          ./scripts/feeds update -i smpackage
           # Install the official feed packages first; do not force overrides.
           ./scripts/feeds install -a -p packages 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install-packages.log"
           ./scripts/feeds install -a -p luci 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install-luci.log"
@@ -111,9 +114,8 @@ jobs:
       - name: Compile firmware
         run: |
           cd openwrt
-          if ! make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-parallel.log"; then
-            make -j1 V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-verbose.log"
-          fi
+          # Capture the actual compiler error in the first attempt; do not restart the whole build.
+          make -j"$(nproc)" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-verbose.log"
 
       - name: Verify R3G firmware and manifest
         run: |
