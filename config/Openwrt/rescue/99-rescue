@@ -1,0 +1,11 @@
+#!/bin/sh
+# Temporary wired RAM rescue only. Keep stock firewall zones and WAN rejection.
+# Avoid retaining settings when installing a regular image.
+[ "$(uci -q get network.lan.proto)" = static ] || exit 1
+uci -q delete network.lan.ipaddr || :
+uci -q delete network.lan.netmask || :
+uci add_list network.lan.ipaddr='192.168.5.1/24' || exit 1
+uci set luci.main.lang='zh_cn' || exit 1
+[ "$(uci -q get network.lan.ipaddr)" = '192.168.5.1/24' ] || exit 1
+[ "$(uci -q get luci.main.lang)" = zh_cn ] || exit 1
+uci commit network && uci commit luci

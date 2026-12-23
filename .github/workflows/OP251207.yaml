@@ -68,8 +68,9 @@ jobs:
           ./scripts/feeds install -a -p luci
           cp "$GITHUB_WORKSPACE/config/Openwrt/rescue.config" .config
           make defconfig
-          grep -Fx CONFIG_TARGET_ROOTFS_INITRAMFS=y .config
-          grep -Fx CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y .config
+          grep -Fx CONFIG_PACKAGE_luci-i18n-base-zh-cn=y .config
+          if grep -Fxq CONFIG_TARGET_ROOTFS_SQUASHFS=y .config; then exit 1; fi
+          install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/rescue/99-rescue" files/etc/uci-defaults/99-rescue
           cp .config "$GITHUB_WORKSPACE/build-logs/resolved.config"
 
       - name: Download sources
@@ -77,6 +78,31 @@ jobs:
           cd openwrt
           make download -j8 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/download.log"
           df -hT
+
+      - name: Inject temporary RAM-only credential
+        env:
+          RESCUE_PASSWORD: ${{ secrets.R3G_RESCUE_PASSWORD }}
+        run: |
+          cd openwrt
+          umask 077
+          python3 - <<'PY'
+          import os, pathlib, subprocess, re
+          secret = os.environ.pop("RESCUE_PASSWORD")
+          if not secret or "\n" in secret or "\r" in secret:
+              raise SystemExit("Set R3G_RESCUE_PASSWORD in Actions secrets and rerun")
+          def encode(*args):
+              return subprocess.check_output(["openssl","passwd","-6","-stdin",*args],
+                                             input=secret+"\n",text=True).strip()
+          digest = encode()
+          assert re.fullmatch(r"\$6\$[./a-zA-Z0-9]{1,16}\$[./a-zA-Z0-9]{86}", digest)
+          assert encode("-salt",digest.split("$")[2]) == digest
+          print("::add-mask::"+digest)
+          p = pathlib.Path("package/base-files/files/etc/shadow")
+          updated, count = re.subn("^root::", "root:" + digest + ":", p.read_text(), flags=re.M)
+          assert count == 1
+          p.write_text(updated)
+          (pathlib.Path(os.environ["RUNNER_TEMP"])/"root.hash").write_text(digest+"\n")
+          PY
 
       - name: Compile firmware
         run: |
@@ -91,6 +117,16 @@ jobs:
           for f in sbin/sysupgrade lib/upgrade/nand.sh lib/upgrade/platform.sh; do
             test -s "${root[0]}/$f"
           done
+          tree="${root[0]}"
+          rescue="$GITHUB_WORKSPACE/config/Openwrt/rescue"
+          cmp "$rescue/99-rescue" "$tree/etc/uci-defaults/99-rescue"
+          test -s "$tree/usr/lib/lua/luci/i18n/base.zh-cn.lmo"
+          test "$(stat -c %a "$tree/etc/shadow")" = 600
+          awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"
+          awk '{gsub(/[\047\042]/, "")} /^config /{zone=($2=="zone"); wan=0}
+               zone && $2=="name" && $3=="wan"{wan=1}
+               wan && $2=="input" && $3=="REJECT"{safe=1}
+               END{exit !safe}' "$tree/etc/config/firewall"
           out="$GITHUB_WORKSPACE/rescue"
           mkdir "$out"
           cp .config "$out/resolved.config"
@@ -99,7 +135,7 @@ jobs:
           mf=(*-xiaomi_mi-router-3g.manifest)
           test "${#img[@]}" = 1
           test "${#mf[@]}" = 1
-          for p in luci-base luci-mod-system luci-theme-bootstrap uhttpd rpcd firewall4 dnsmasq ubi-utils fwtool mtd; do
+          for p in luci-i18n-base-zh-cn luci-base luci-mod-system luci-theme-bootstrap uhttpd rpcd firewall4 dnsmasq ubi-utils fwtool mtd; do
             grep -E "^${p}[[:space:]]" "$mf"
           done
           if grep -E '^(kmod-usb3|kmod-usb-storage|kmod-nft-fullcone|sing-box|xray-core|adguardhome|luci-app-passwall)[[:space:]]' "$mf"; then exit 1; fi
@@ -121,7 +157,7 @@ jobs:
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v6
         with:
-          name: R3G-25.12.7-LuCI-initramfs-${{ github.run_id }}
+          name: R3G-25.12.7-LuCI-zh-CN-initramfs-${{ github.run_id }}
           path: rescue/
           if-no-files-found: error
           retention-days: 30
