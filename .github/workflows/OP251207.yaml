@@ -81,7 +81,7 @@ jobs:
 
       - name: Inject temporary RAM-only credential
         env:
-          RESCUE_PASSWORD: ${{ secrets.R3G_RESCUE_PASSWORD }}
+          RESCUE_PASSWORD: ${{ secrets.R3G_PASSWORD }}
         run: |
           cd openwrt
           umask 077
@@ -89,7 +89,7 @@ jobs:
           import os, pathlib, subprocess, re
           secret = os.environ.pop("RESCUE_PASSWORD")
           if not secret or "\n" in secret or "\r" in secret:
-              raise SystemExit("Set R3G_RESCUE_PASSWORD in Actions secrets and rerun")
+              raise SystemExit("Set R3G_PASSWORD in Actions secrets and rerun")
           def encode(*args):
               return subprocess.check_output(["openssl","passwd","-6","-stdin",*args],
                                              input=secret+"\n",text=True).strip()
