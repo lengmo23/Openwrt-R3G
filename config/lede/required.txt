@@ -1,0 +1,6 @@
+swconfig kmod-mt753x-switch kmod-mediatek-hnat kmod-mt7603 kmod-mt76x2
+firewall4 kmod-nft-fullcone luci luci-app-firewall luci-ssl
+luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns
+adguardhome mosdns xray-core sing-box hysteria wireguard-tools luci-proto-wireguard zerotier
+kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm kmod-usb-net-ipheth
+usbmuxd libimobiledevice libimobiledevice-utils libusbmuxd libplist
