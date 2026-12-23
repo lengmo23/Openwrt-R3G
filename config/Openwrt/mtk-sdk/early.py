@@ -119,6 +119,9 @@ with TemporaryDirectory() as tmp:
     require(probe.index("if (mtk_vendor_ppe(eth))") < probe.index("soc->offload_version = 0;") <
             probe.index("eth->r3g_vendor_ppe = true;") < probe.index("devm_platform_ioremap_resource("),
             "PPE must be ceded before any register is mapped")
+    rx = soc[soc.index("static int mtk_poll_rx("):]
+    require(rx.index("skb_put(skb, pktlen);") < rx.index("rcu_dereference_bh(r3g_bound_rx)") <
+            rx.index("eth_type_trans(skb, netdev)"), "translated frames must not reach the stack")
     nft = (root/"net/netfilter/nf_tables_api.c").read_text()
     nft = nft[nft.index("static int nf_tables_commit(struct net *net"):]
     require(nft.index("net->nft.gencursor = nft_gencursor_next(net);") <

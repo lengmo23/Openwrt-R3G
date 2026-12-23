@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* MT7621 V1.1 wired IPv4 entry encoding and the erase barrier.
+/* MT7621 V1.1 IPv4 entry encoding and the erase barrier.
  * v1_test.c compiles this same file against a simulated PPE, so nothing here
  * may depend on the kernel beyond the r3g_rd/r3g_wr/r3g_wait accessors.
  */
@@ -48,11 +48,21 @@ static void r3g_fill(struct foe_entry *e, const struct r3g_flow *f, u32 stamp)
 	h->new_dip = f->new_dip;
 	h->new_sport = f->new_sport;
 	h->new_dport = f->new_dport;
-	h->iblk2.dp = NR_GMAC1_PORT;
 	h->iblk2.port_mg = 0x3f;
 	h->iblk2.port_ag = 0x3f;
 	h->iblk2.dscp = f->dscp;
-	h->sp_tag = 1U << f->port;	/* MTK special tag, egress port bitmap */
+	if (f->port == R3G_WIFI) {
+		/* To the CPU, which hands the translated frame to the AP. Tagged
+		 * as in the SDK for one GMAC without WDMA; RX DMA untags it.
+		 */
+		h->iblk2.dp = NR_PDMA_PORT;
+		h->sp_tag = 0x0800;
+		h->vlan1 = 2;
+		e->bfib1.vpm = 1;
+	} else {
+		h->iblk2.dp = NR_GMAC1_PORT;
+		h->sp_tag = 1U << f->port;	/* MTK special tag, egress port bitmap */
+	}
 	h->dmac_hi = (u32)f->dmac[0] << 24 | f->dmac[1] << 16 | f->dmac[2] << 8 | f->dmac[3];
 	h->dmac_lo = f->dmac[4] << 8 | f->dmac[5];
 	h->smac_hi = (u32)f->smac[0] << 24 | f->smac[1] << 16 | f->smac[2] << 8 | f->smac[3];
@@ -64,6 +74,31 @@ static void r3g_fill(struct foe_entry *e, const struct r3g_flow *f, u32 stamp)
 	e->bfib1.pkt_type = IPV4_HNAPT;
 	e->bfib1.udp = f->udp;
 	e->bfib1.state = BIND;
+}
+
+static u32 r3g_be(const u8 *p, int n)
+{
+	u32 v = 0;
+
+	while (n--)
+		v = v << 8 | *p++;
+	return v;
+}
+
+/* Is this frame from the PPE exactly what the binding translates to? Returns
+ * the IPv4 header offset, 18 if a VLAN tag is still in line, or 0.
+ */
+static u32 r3g_wifi_match(const u8 *p, u32 len, const struct r3g_flow *f)
+{
+	u32 off = len >= 14 && r3g_be(p + 12, 2) == 0x0800 ? 14 : 18;
+	const u8 *ip = p + off;
+
+	if (len < off + 28 || r3g_be(ip - 2, 2) != 0x0800 || memcmp(p, f->dmac, 6) ||
+	    ip[0] != 0x45 || (r3g_be(ip + 6, 2) & 0x3fff) || ip[9] != (f->udp ? 17 : 6) ||
+	    r3g_be(ip + 12, 4) != f->new_sip || r3g_be(ip + 16, 4) != f->new_dip ||
+	    r3g_be(ip + 20, 2) != f->new_sport || r3g_be(ip + 22, 2) != f->new_dport)
+		return 0;
+	return off;
 }
 
 /* The hardware parsed the original tuple. Never trust the index alone. */

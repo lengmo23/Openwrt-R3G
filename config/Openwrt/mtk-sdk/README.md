@@ -282,6 +282,30 @@ Everything else keeps the software path. The entry encoding is compared bit by
 bit with the native 6.12 V1 encoder. The one difference is the port accounting
 group: 0x3f as in the MT7621 vendor driver, 0x1f in the native one.
 
+### WAN to Wi-Fi (not run on hardware yet)
+
+MT7621 has no DMA path from the PPE to the radios (`whnat` is false in the SDK),
+so the CPU still sends every Wi-Fi frame. What moves to the PPE is NAT, routing
+and the firewall lookup. No vendor Wi-Fi driver is involved: the radios run mt76.
+
+A flow from WAN to a "wlan" netdev, bridged on br-lan or routed, binds with PSE
+port 0 (PDMA) and VLAN 2, the encoding the SDK uses for one GMAC without WDMA.
+`999-zzzzz-r3g-wifi.patch` hands frames with reason "bound, forced to CPU" to
+`r3g_wifi_rx()` before `eth_type_trans()`. The frame goes to the AP only if its
+slot has a live binding and its MAC, addresses, protocol and ports are what that
+binding translates to. Anything else is dropped. A revoked Wi-Fi flow therefore
+stops even if a cache pulse had no effect, unlike a wired one.
+
+Unproven assumptions: the PPE translates frames for port 0, reports reason 0x16
+with the slot index, and RX DMA removes the VLAN (an in-line tag is handled too).
+`status` shows the first returned frame as `wifi_first` (rxd2, rxd3, rxd4, 24
+bytes). If no usable frame ever returns, the module clears its `wifi` parameter
+and Wi-Fi goes back to software. The switch also works by hand, within a second:
+`echo 0 > /sys/module/mtkhnat/parameters/wifi`.
+
+Wi-Fi to WAN stays in software. It needs a transmit path into the PPE. Frames
+also skip GRO on this path, so the gain has to be measured, not assumed.
+
 ### Revocation
 
 A binding pins its conntrack, route and neighbour. nftables commits and link,
@@ -311,8 +335,8 @@ table, no CAH_DBG reads or line locking, no FE_GLO_CFG writes.
 - Every nftables commit revokes everything, including dnsmasq or proxy nftset
   updates. Frequent updates cost throughput, not correctness.
 - A deleted conntrack can keep forwarding for up to about one second.
-- Conntrack accounting misses hardware packets. IPv6, PPPoE, VLAN and Wi-Fi
-  are not accelerated.
+- Conntrack accounting misses hardware packets. IPv6, PPPoE, VLAN and
+  Wi-Fi uploads are not accelerated.
 
 ### Bench images
 
@@ -332,7 +356,8 @@ partition (radio calibration, MAC addresses) and the full flash first.
 
 LAN is 192.168.5.1/24 with SSH, stock firewall with WAN rejecting input, iperf3,
 tcpdump, conntrack and ethtool, plus Chinese LuCI including its firmware
-upgrade page. No Wi-Fi, Full Cone or proxies. The
+upgrade page. No Full Cone or proxies. Both radios start as open APs "OpenWrt" on
+LAN with country CN (`99-r3g-wifi`): set a key at once. The
 initial root password comes from the `R3G_PASSWORD` secret. Change it after the
 first login. `mtkhnat` is included but never loaded at boot, so a reboot always
 returns to software forwarding.
@@ -355,5 +380,8 @@ returns to software forwarding.
    down and up, change an IP address. No stale forwarding, traffic recovers.
 7. Trigger an FE reset under load. The epoch ends even, the feed returns, new
    flows bind, no stall.
-8. Unload and reload the module under load. Then 24 h mixed traffic.
+8. Wi-Fi client on 5 GHz, then 2.4 GHz: compare throughput and CPU with `wifi` 0
+   and 1. With 1, `wifi_tx` grows, `wifi_bad` stays 0, `bindings` names the AP.
+   Then `revoke-test.sh <client> 100 <AP netdev>`, and roam between the bands.
+9. Unload and reload the module under load. Then 24 h mixed traffic.
    `quarantined` must stay 0. Any "PPE disabled until reboot" is a stop.

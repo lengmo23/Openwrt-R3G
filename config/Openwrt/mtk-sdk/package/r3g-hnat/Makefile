@@ -14,7 +14,7 @@ HNAT_DIR:=$(LINUX_DIR)/drivers/net/ethernet/mediatek/mtk_hnat
 
 define KernelPackage/r3g-hnat
   SUBMENU:=Network Devices
-  TITLE:=MediaTek HNAT V1.1, plain IPv4 (R3G bench)
+  TITLE:=MediaTek HNAT V1.1, IPv4 (R3G bench)
   DEPENDS:=@TARGET_ramips_mt7621 +kmod-nf-conntrack
   FILES:=$(HNAT_DIR)/mtkhnat.ko
 endef

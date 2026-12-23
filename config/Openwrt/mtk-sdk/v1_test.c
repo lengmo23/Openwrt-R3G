@@ -176,6 +176,78 @@ static void encoding(void)
 		}
 }
 
+/* To the CPU: as the native entry for PSE port 0, plus the SDK's VLAN mark. */
+static void wifi_encoding(void)
+{
+	static const struct mtk_soc_data soc = { .offload_version = 1 };
+	struct mtk_eth eth = { .soc = &soc };
+	struct r3g_flow f = flow;
+	struct mtk_foe_entry ref;
+	struct foe_entry e;
+	u32 a[20], b[20];
+
+	f.port = R3G_WIFI;
+	r3g_fill(&e, &f, 0);
+	assert(e.ipv4_hnapt.iblk2.dp == NR_PDMA_PORT && e.bfib1.vlan_layer == 1 &&
+	       e.bfib1.vpm == 1 && e.ipv4_hnapt.vlan1 == 2);
+	e.bfib1.vlan_layer = 0;
+	e.bfib1.vpm = 0;
+	e.ipv4_hnapt.vlan1 = 0;
+	assert(!mtk_foe_entry_prepare(&eth, &ref, MTK_PPE_PKT_TYPE_IPV4_HNAPT, IPPROTO_TCP,
+				      NR_PDMA_PORT, (u8 *)f.smac, (u8 *)f.dmac));
+	assert(!mtk_foe_entry_set_ipv4_tuple(&eth, &ref, 0, be32_to_cpu(f.sip), be16_to_cpu(f.sport),
+					     be32_to_cpu(f.dip), be16_to_cpu(f.dport)));
+	assert(!mtk_foe_entry_set_ipv4_tuple(&eth, &ref, 1, be32_to_cpu(f.new_sip), be16_to_cpu(f.new_sport),
+					     be32_to_cpu(f.new_dip), be16_to_cpu(f.new_dport)));
+	memcpy(a, &e, sizeof(a));
+	memcpy(b, &ref, sizeof(b));
+	assert((a[4] ^ b[4]) == (0x3fU ^ 0x1fU) << 18);
+	a[4] = b[4];
+	assert(!memcmp(a, b, sizeof(a)));
+}
+
+/* Only the exact translated frame of a live binding may reach the AP. */
+static void wifi_frames(void)
+{
+	static const u8 frame[] = {
+		0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x08, 0x00,
+		0x45, 0, 0, 40, 0, 1, 0x40, 0, 63, 6, 0, 0, 0x64, 0x40, 1, 2, 8, 8, 4, 4,
+		0x9c, 0x41, 0x01, 0xbb, 0, 0, 0, 0 };
+	/* dmac, type, ihl, fragment offset, MF, protocol, addresses, ports */
+	static const u8 checked[] = { 0, 5, 12, 13, 14, 20, 21, 23, 26, 29, 30, 33, 34, 35, 36, 37 };
+	u8 p[sizeof(frame) + 4];
+	struct r3g_flow f = flow;
+
+	assert(r3g_wifi_match(frame, sizeof(frame), &f) == 14);
+	for (u32 len = 0; len < sizeof(frame); len++) {
+		/* Exact size allocation semantics: nothing past len may be needed. */
+		memset(p, 0xff, sizeof(p));
+		memcpy(p, frame, len);
+		assert(!r3g_wifi_match(p, len, &f));
+	}
+	for (u32 i = 0; i < sizeof(checked); i++) {
+		memcpy(p, frame, sizeof(frame));
+		p[checked[i]] ^= 1;
+		assert(!r3g_wifi_match(p, sizeof(frame), &f));
+	}
+	memcpy(p, frame, sizeof(frame));
+	p[20] ^= 0x20;	/* more fragments */
+	assert(!r3g_wifi_match(p, sizeof(frame), &f));
+
+	memcpy(p, frame, 12);
+	memcpy(p + 12, "\x81\x00\x00\x02", 4);
+	memcpy(p + 16, frame + 12, sizeof(frame) - 12);
+	assert(r3g_wifi_match(p, sizeof(p), &f) == 18);
+	assert(!r3g_wifi_match(p, sizeof(p) - 1, &f));
+
+	f.udp = 1;
+	assert(!r3g_wifi_match(frame, sizeof(frame), &f));
+	/* Not translated yet: the original destination is not accepted. */
+	f = flow;
+	f.new_dip ^= 1;
+	assert(!r3g_wifi_match(frame, sizeof(frame), &f));
+}
+
 static void tuples(void)
 {
 	struct foe_entry e;
@@ -276,7 +348,11 @@ int main(void)
 	/* Only WAN <-> LAN, and only within one even epoch. */
 	assert(r3g_candidate(2, 2, 1, 2) && r3g_candidate(2, 2, 3, 1));
 	assert(!r3g_candidate(2, 4, 1, 2) && !r3g_candidate(3, 3, 1, 2) && !r3g_candidate(2, 2, 2, 3));
+	assert(r3g_candidate(2, 2, 1, R3G_WIFI) && !r3g_candidate(2, 4, 1, R3G_WIFI) &&
+	       !r3g_candidate(2, 2, 2, R3G_WIFI) && !r3g_candidate(2, 2, R3G_WIFI, 1));
 	encoding();
+	wifi_encoding();
+	wifi_frames();
 	tuples();
 	erase();
 	feed();

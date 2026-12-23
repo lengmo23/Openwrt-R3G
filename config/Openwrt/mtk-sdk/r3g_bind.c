@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Plain IPv4 wired takeover for the vendor HNAT on R3G (MT7621, DSA).
+/* Plain IPv4 takeover for the vendor HNAT on R3G (MT7621, DSA).
  *
  * This is the only packet hook the vendor module registers. It binds a flow
  * after the packet passed the whole ruleset, and needs no skb headroom. Each
  * bound slot pins its conntrack, route and neighbour; when any of them, the
  * ruleset or the topology changes, the slot is erased behind r3g_erase().
  * Everything not explicitly accepted stays on the software path.
+ *
+ * WAN to Wi-Fi: MT7621 has no DMA path to the radios. The PPE translates and
+ * returns the frame to the CPU, and r3g_wifi_rx() queues it on the AP netdev.
+ * It forwards only frames that match a live binding, so a revoked Wi-Fi flow
+ * stops even if the PPE still had it cached.
  */
 #include <linux/debugfs.h>
 #include <linux/if_bridge.h>
@@ -39,6 +44,12 @@ static_assert(sizeof(struct foe_entry) == 80);
 extern atomic_t r3g_rx_users;
 extern atomic_t r3g_rx_epoch;
 extern struct blocking_notifier_head r3g_ruleset_chain;
+extern bool (__rcu *r3g_bound_rx)(struct sk_buff *skb, const struct mtk_rx_dma_v2 *rxd);
+
+/* Clears itself when the hardware does not return usable frames. */
+static bool wifi = true;
+module_param(wifi, bool, 0600);
+MODULE_PARM_DESC(wifi, "Translate WAN to Wi-Fi flows in the PPE");
 
 struct r3g_binding {
 	struct r3g_flow flow;
@@ -46,6 +57,9 @@ struct r3g_binding {
 	struct dst_entry *dst;
 	struct neighbour *neigh;
 	u32 timeout;
+	struct net_device *ap;	/* Wi-Fi egress, else NULL */
+	u32 stamp;
+	struct rcu_head rcu;
 };
 
 /* Lock order: rtnl or nft commit mutex, r3g_lock, ct->lock. */
@@ -59,12 +73,16 @@ static struct delayed_work r3g_gc;
 static struct dentry *r3g_dir;
 
 enum { S_SEEN, S_PACKET, S_CT, S_ROUTE, S_PATH, S_SLOT, S_BOUND, S_AGED,
-       S_REVOKED, S_FLUSH, S_MAX };
+       S_REVOKED, S_FLUSH, S_WIFI_TX, S_WIFI_LATE, S_WIFI_BAD, S_MAX };
 static const char * const stat_name[S_MAX] = {
 	"rate_reached", "skip_packet", "skip_conntrack", "skip_route", "skip_path",
-	"skip_slot", "bound", "aged", "revoked", "flushes" };
+	"skip_slot", "bound", "aged", "revoked", "flushes", "wifi_tx", "wifi_late",
+	"wifi_bad" };
 static atomic_t stat[S_MAX];
 #define count(s) atomic_inc(&stat[s])
+
+/* First frame the PPE returned for a Wi-Fi flow, for the bench log. */
+static struct { u32 rxd2, rxd3, rxd4; u8 head[24]; } wifi_first;
 
 static int r3g_user_port(const struct net_device *dev)
 {
@@ -101,12 +119,33 @@ static bool r3g_ingress_ok(struct net_device *in, int port)
 	return false;
 }
 
-static int r3g_egress_port(const struct net_device *out, const u8 *dmac)
+/* cfg80211 names the type; its structs differ between backports and kernel. */
+static bool r3g_is_wifi(const struct net_device *dev)
+{
+	return dev->dev.type && dev->dev.type->name && !strcmp(dev->dev.type->name, "wlan");
+}
+
+static int r3g_egress_port(const struct net_device *out, const u8 *dmac,
+			   struct net_device **ap)
 {
 	struct net_device_path_stack stack = {};
+	struct net_device_path_ctx ctx = { .dev = out };
+	struct net_device_path path = {};
 
-	if (netif_is_bridge_master(out) && br_vlan_enabled(out))
-		return 0;
+	*ap = NULL;
+	if (netif_is_bridge_master(out)) {
+		if (br_vlan_enabled(out))
+			return 0;
+		ether_addr_copy(ctx.daddr, dmac);
+		if (out->netdev_ops->ndo_fill_forward_path(&ctx, &path))
+			return 0;
+	}
+	if (r3g_is_wifi(ctx.dev)) {
+		if (!READ_ONCE(wifi) || !netif_running(ctx.dev) || !netif_carrier_ok(ctx.dev))
+			return 0;
+		*ap = (struct net_device *)ctx.dev;
+		return R3G_WIFI;
+	}
 	if (dev_fill_forward_path(out, dmac, &stack))
 		return 0;
 	return r3g_wired_port(&stack, hnat_priv->eth->netdev[0]);
@@ -127,6 +166,7 @@ static bool r3g_ct_ok(const struct nf_conn *ct)
 
 static bool r3g_still_valid(const struct r3g_binding *b)
 {
+	struct net_device *ap;
 	u8 ha[ETH_ALEN] __aligned(2);
 
 	if (!r3g_ct_ok(b->ct) || !dst_check(b->dst, 0) ||
@@ -136,7 +176,7 @@ static bool r3g_still_valid(const struct r3g_binding *b)
 	neigh_ha_snapshot((char *)ha, b->neigh, b->dst->dev);
 	return ether_addr_equal(ha, b->flow.dmac) &&
 	       ether_addr_equal(b->dst->dev->dev_addr, b->flow.smac) &&
-	       r3g_egress_port(b->dst->dev, ha) == b->flow.port;
+	       r3g_egress_port(b->dst->dev, ha, &ap) == b->flow.port && ap == b->ap;
 }
 
 static void r3g_release(u32 slot)
@@ -144,7 +184,7 @@ static void r3g_release(u32 slot)
 	struct r3g_binding *b = binds[slot];
 
 	lockdep_assert_held(&r3g_lock);
-	binds[slot] = NULL;
+	RCU_INIT_POINTER(binds[slot], NULL);
 	__clear_bit(slot, bound);
 	active--;
 	if (nf_ct_protonum(b->ct) == IPPROTO_TCP) {
@@ -157,7 +197,7 @@ static void r3g_release(u32 slot)
 	neigh_release(b->neigh);
 	dst_release(b->dst);
 	nf_ct_put(b->ct);
-	kfree(b);
+	kfree_rcu(b, rcu);
 }
 
 /* Erase before release. On failure the PPE input is off for good, so the
@@ -194,8 +234,72 @@ static void r3g_revoke_all(void)
 	count(S_FLUSH);
 }
 
+static void r3g_wifi_off(const char *why)
+{
+	if (!READ_ONCE(wifi))
+		return;
+	WRITE_ONCE(wifi, false);
+	pr_warn("r3g_hnat: Wi-Fi offload disabled, %s\n", why);
+	mod_delayed_work(system_wq, &r3g_gc, 0);
+}
+
+/* NAPI context. Takes every frame of a Wi-Fi binding, and every frame whose
+ * binding is gone: it is translated already and must not enter the stack.
+ */
+static bool r3g_wifi_rx(struct sk_buff *skb, const struct mtk_rx_dma_v2 *rxd)
+{
+	u32 slot = rxd->rxd4 & MTK_RXD4_FOE_ENTRY, off;
+	const struct r3g_binding *b;
+
+	rcu_read_lock();
+	b = slot < DEF_ETRY_NUM ? rcu_dereference(binds[slot]) : NULL;
+	if (b && !b->ap) {
+		rcu_read_unlock();
+		return false;
+	}
+	if (!b) {
+		count(S_WIFI_LATE);
+		goto drop;
+	}
+	if (!wifi_first.rxd4 && skb_headlen(skb) >= sizeof(wifi_first.head)) {
+		memcpy(wifi_first.head, skb->data, sizeof(wifi_first.head));
+		wifi_first.rxd2 = rxd->rxd2;
+		wifi_first.rxd3 = rxd->rxd3;
+		wifi_first.rxd4 = rxd->rxd4;
+	}
+	off = r3g_wifi_match(skb->data, skb_headlen(skb), &b->flow);
+	if (!off) {
+		/* A slot can be rebound with old frames still in the ring. Only
+		 * a layout that never worked says the hardware disagrees.
+		 */
+		count(S_WIFI_BAD);
+		if (!atomic_read(&stat[S_WIFI_TX]) && atomic_read(&stat[S_WIFI_BAD]) >= 8)
+			r3g_wifi_off("unexpected frame layout");
+		goto drop;
+	}
+	if (off == ETH_HLEN + VLAN_HLEN) {
+		memmove(skb->data + VLAN_HLEN, skb->data, 2 * ETH_ALEN);
+		__skb_pull(skb, VLAN_HLEN);
+	}
+	skb_reset_mac_header(skb);
+	skb_set_network_header(skb, ETH_HLEN);
+	skb->protocol = htons(ETH_P_IP);
+	skb->ip_summed = CHECKSUM_NONE;
+	skb->dev = b->ap;
+	count(S_WIFI_TX);
+	dev_queue_xmit(skb);
+	rcu_read_unlock();
+	return true;
+drop:
+	rcu_read_unlock();
+	dev_kfree_skb_any(skb);
+	return true;
+}
+
 static void r3g_gc_work(struct work_struct *work)
 {
+	static int silent;
+	bool hit = false;
 	u32 slot = 0;
 
 	/* Validate in short sections; a slot marked stale cannot be rebound
@@ -209,6 +313,8 @@ static void r3g_gc_work(struct work_struct *work)
 		for_each_set_bit_from(slot, bound, end) {
 			struct r3g_binding *b = binds[slot];
 
+			hit |= b->ap && b->stamp !=
+			       FIELD_GET(GENMASK(14, 0), READ_ONCE(ppe.table[slot].info_blk1));
 			if (!r3g_same_tuple(&ppe.table[slot], &b->flow, BIND)) {
 				/* Aged out or closed by the hardware. DRAM alone does
 				 * not prove the cached copy is gone: erase it too.
@@ -225,6 +331,9 @@ static void r3g_gc_work(struct work_struct *work)
 		rcu_read_unlock();
 		slot = end;
 	}
+	/* The PPE stamps hits, yet no frame ever came back: do not black-hole. */
+	if (hit && !atomic_read(&stat[S_WIFI_TX]) && ++silent >= 3)
+		r3g_wifi_off("the PPE returns no frames");
 	spin_lock_bh(&r3g_lock);
 	bitmap_and(stale, stale, bound, DEF_ETRY_NUM);
 	r3g_drop(stale);
@@ -283,7 +392,8 @@ static void r3g_commit(u32 slot, struct r3g_binding *b)
 {
 	struct foe_entry *foe = &ppe.table[slot], e;
 
-	r3g_fill(&e, &b->flow, foe_timestamp(hnat_priv, false));
+	b->stamp = foe_timestamp(hnat_priv, false) & GENMASK(14, 0);
+	r3g_fill(&e, &b->flow, b->stamp);
 	memcpy(&foe->data, &e.data, sizeof(e.data));
 	/* The engine may read the slot as soon as the state turns BIND. */
 	wmb();
@@ -349,7 +459,7 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 	}
 	neigh_ha_snapshot((char *)b->flow.dmac, n, dst->dev);
 	ether_addr_copy(b->flow.smac, dst->dev->dev_addr);
-	b->flow.port = r3g_egress_port(dst->dev, b->flow.dmac);
+	b->flow.port = r3g_egress_port(dst->dev, b->flow.dmac, &b->ap);
 	if (!is_valid_ether_addr(b->flow.dmac) || !r3g_ingress_ok(state->in, rx->ingress) ||
 	    !r3g_candidate(rx->epoch, atomic_read(&r3g_rx_epoch), rx->ingress, b->flow.port)) {
 		count(S_PATH);
@@ -379,7 +489,7 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 		ct->proto.tcp.seen[1].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
 		spin_unlock(&ct->lock);
 	}
-	binds[slot] = b;
+	rcu_assign_pointer(binds[slot], b);
 	__set_bit(slot, bound);
 	active++;
 	r3g_commit(slot, b);
@@ -488,6 +598,11 @@ static int status_show(struct seq_file *m, void *v)
 		   r3g_rd(R3G_PPE + PPE_CAH_CTRL));
 	for (i = 0; i < S_MAX; i++)
 		seq_printf(m, "%s %d\n", stat_name[i], atomic_read(&stat[i]));
+	seq_printf(m, "wifi %d\n", READ_ONCE(wifi));
+	if (wifi_first.rxd4)
+		seq_printf(m, "wifi_first %08x %08x %08x %*phN\n", wifi_first.rxd2,
+			   wifi_first.rxd3, wifi_first.rxd4,
+			   (int)sizeof(wifi_first.head), wifi_first.head);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(status);
@@ -501,10 +616,11 @@ static int bindings_show(struct seq_file *m, void *v)
 		const struct r3g_flow *f = &binds[slot]->flow;
 		__be32 a[4] = { htonl(f->sip), htonl(f->dip), htonl(f->new_sip), htonl(f->new_dip) };
 
-		seq_printf(m, "%u %s %pI4:%u>%pI4:%u nat %pI4:%u>%pI4:%u port %u ib1 %08x\n",
+		seq_printf(m, "%u %s %pI4:%u>%pI4:%u nat %pI4:%u>%pI4:%u port %u ib1 %08x%s%s\n",
 			   slot, f->udp ? "udp" : "tcp", &a[0], f->sport, &a[1], f->dport,
 			   &a[2], f->new_sport, &a[3], f->new_dport, f->port,
-			   READ_ONCE(ppe.table[slot].info_blk1));
+			   READ_ONCE(ppe.table[slot].info_blk1),
+			   binds[slot]->ap ? " " : "", binds[slot]->ap ? binds[slot]->ap->name : "");
 	}
 	spin_unlock_bh(&r3g_lock);
 	return 0;
@@ -566,6 +682,7 @@ int r3g_bind_start(void)
 	r3g_dir = debugfs_create_dir("r3g_hnat", NULL);
 	debugfs_create_file("status", 0400, r3g_dir, NULL, &status_fops);
 	debugfs_create_file("bindings", 0400, r3g_dir, NULL, &bindings_fops);
+	rcu_assign_pointer(r3g_bound_rx, r3g_wifi_rx);
 	atomic_inc(&r3g_rx_users);
 	schedule_delayed_work(&r3g_gc, HZ);
 	r3g_set_hold(R3G_HOLD_INIT, false);
@@ -590,6 +707,7 @@ void r3g_bind_stop(void)
 	unregister_netevent_notifier(&r3g_neigh_nb);
 	blocking_notifier_chain_unregister(&r3g_ruleset_chain, &r3g_ruleset_nb);
 	unregister_netdevice_notifier(&r3g_netdev_nb);
+	RCU_INIT_POINTER(r3g_bound_rx, NULL);
 	synchronize_net();
 	cancel_delayed_work_sync(&r3g_gc);
 	r3g_revoke_all();

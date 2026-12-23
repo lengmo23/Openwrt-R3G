@@ -56,7 +56,7 @@ jobs:
           git -C openwrt log -1 --format=fuller | tee "$GITHUB_WORKSPACE/build-logs/source.log"
           ln -s /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
-      # Bench image only: no proxies, Full Cone or Wi-Fi. The full package set
+      # Bench image only: no proxies or Full Cone, Wi-Fi with the open mt76. The full package set
       # stays on migration/openwrt-25.12.7 until the takeover passed on hardware.
       - name: Install pinned official feeds and resolve bench configuration
         run: |
@@ -69,6 +69,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" .config
           install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/OP251207-defaults.sh" files/etc/uci-defaults/99-r3g-defaults
           install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/99-r3g-bench" files/etc/uci-defaults/99-r3g-bench
+          install -Dm644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/99-r3g-wifi" files/etc/board.d/99-r3g-wifi
           make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/defconfig.log"
           cp .config "$GITHUB_WORKSPACE/build-logs/resolved.config"
           grep '=y$' "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" | while read -r opt; do
@@ -93,6 +94,7 @@ jobs:
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zz-r3g-flow.patch" target/linux/ramips/patches-6.12/
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzz-r3g-index.patch" target/linux/ramips/patches-6.12/
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzz-r3g-owner.patch" target/linux/ramips/patches-6.12/
+          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzzz-r3g-wifi.patch" target/linux/ramips/patches-6.12/
           patch --batch --forward --fuzz=0 -p1 < "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/dts-owner.patch"
           install -Dm644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/r3g_audit.h" target/linux/ramips/files/drivers/net/ethernet/mediatek/r3g_audit.h
           for goal in tools/install toolchain/install target/linux/compile; do
@@ -143,7 +145,7 @@ jobs:
           test -s "${mod[0]}"
           # Chinese LuCI with its firmware upgrade page and what sysupgrade needs.
           for f in usr/lib/lua/luci/i18n/base.zh-cn.lmo www/luci-static/resources/view/system/flash.js \
-                   etc/uci-defaults/99-r3g-bench sbin/sysupgrade lib/upgrade/nand.sh lib/upgrade/platform.sh; do
+                   etc/uci-defaults/99-r3g-bench etc/board.d/99-r3g-wifi sbin/sysupgrade lib/upgrade/nand.sh lib/upgrade/platform.sh; do
             test -s "$tree/$f"
           done
           # Step 1 of the bench plan needs a boot without the module.
@@ -173,7 +175,7 @@ jobs:
           test "$(tar xOf "$base-sysupgrade.bin" sysupgrade-xiaomi_mi-router-3g/root | head -c 4)" = hsqs
           "$GITHUB_WORKSPACE/openwrt/staging_dir/host/bin/fwtool" -i "$RUNNER_TEMP/meta.json" "$base-sysupgrade.bin"
           grep -F '"xiaomi,mi-router-3g"' "$RUNNER_TEMP/meta.json"
-          for p in kmod-r3g-hnat iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq luci-base luci-mod-system luci-i18n-base-zh-cn uhttpd rpcd ubi-utils fwtool mtd; do
+          for p in kmod-r3g-hnat kmod-mt7603 kmod-mt76x2 wpad-basic-mbedtls iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq luci-base luci-mod-system luci-i18n-base-zh-cn uhttpd rpcd ubi-utils fwtool mtd; do
             grep -E "^${p}[[:space:]]" "$mf"
           done
           python3 - "$img" "$base-kernel1.bin" <<'PY'

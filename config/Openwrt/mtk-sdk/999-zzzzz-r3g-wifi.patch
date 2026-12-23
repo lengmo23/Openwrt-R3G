@@ -1,0 +1,35 @@
+R3G: hand frames the PPE translated for the CPU to the vendor HNAT module.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2374,6 +2374,10 @@
+ atomic_t r3g_rx_epoch = ATOMIC_INIT(2);
+ EXPORT_SYMBOL_GPL(r3g_rx_epoch);
+ 
++/* Frames the vendor owned PPE translated but could not deliver itself. */
++bool (__rcu *r3g_bound_rx)(struct sk_buff *skb, const struct mtk_rx_dma_v2 *rxd);
++EXPORT_SYMBOL_GPL(r3g_bound_rx);
++
+ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		       struct mtk_eth *eth)
+ {
+@@ -2536,6 +2540,19 @@
+ 			rxdcsum = &trxd.rxd4;
+ 		}
+ 
++		if (unlikely(reason == MTK_PPE_CPU_REASON_HIT_BIND_FORCE_CPU &&
++			     eth->r3g_vendor_ppe)) {
++			bool (*fn)(struct sk_buff *skb, const struct mtk_rx_dma_v2 *rxd);
++
++			fn = rcu_dereference_bh(r3g_bound_rx);
++			if (!fn) {
++				dev_kfree_skb_any(skb);
++				goto skip_rx;
++			}
++			if (fn(skb, &trxd))
++				goto skip_rx;
++		}
++
+ 		if (*rxdcsum & eth->soc->rx.dma_l4_valid)
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 		else

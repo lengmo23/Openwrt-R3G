@@ -1,0 +1,10 @@
+# Commissioning default asked for by the owner: open 2.4 and 5 GHz APs on LAN.
+# Without a country the generator leaves the 5 GHz AP disabled.
+. /lib/functions/uci-defaults.sh
+
+board_config_update
+ucidef_set_wireless all OpenWrt none
+ucidef_set_country CN
+board_config_flush
+
+exit 0

@@ -25,7 +25,7 @@ file "$eth/mtk_hnat/mtkhnat.ko"
 test -s "$eth/mtk_hnat/mtkhnat.ko"
 hnat_symbols="$GITHUB_WORKSPACE/build-logs/mtkhnat-symbols.log"
 "${compilers[0]%gcc}nm" -u "$eth/mtk_hnat/mtkhnat.ko" | tee "$hnat_symbols"
-for sym in r3g_ruleset_chain r3g_fe_reset_chain r3g_rx_epoch r3g_rx_users nf_register_net_hook dev_fill_forward_path; do
+for sym in r3g_ruleset_chain r3g_fe_reset_chain r3g_rx_epoch r3g_rx_users r3g_bound_rx nf_register_net_hook dev_fill_forward_path; do
     grep -w "$sym" "$hnat_symbols"
 done
 
