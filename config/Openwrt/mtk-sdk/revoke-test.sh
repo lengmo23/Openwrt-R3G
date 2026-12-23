@@ -1,16 +1,17 @@
 #!/bin/sh
 # Bench test: does traffic to a LAN client stop once nftables drops it?
 # Run on the router while the client on lan1 downloads at full speed:
-#   sh revoke-test.sh <client IPv4> [rounds] [port]
+#   sh revoke-test.sh <client IPv4 or IPv6> [rounds] [port]
 # For a Wi-Fi client pass its AP netdev as port, for example phy1-ap0.
 # Bytes sent by the CPU (tx_bytes) are compared with bytes that left the switch
 # port (TxBytes). The difference was forwarded by the PPE.
 # On Wi-Fi every frame passes the CPU, so there "hw packets" are the frames the
 # PPE translated for the AP plus those the CPU gave the PPE for upload, and the
 # CPU column stays 0.
+case $1 in *:*) fam=ip6 ;; *) fam=ip ;; esac
 ip=$1; rounds=${2:-5}; dev=${3:-lan1}
 d=${R3G_DIR:-/sys/kernel/debug/r3g_hnat}
-[ -n "$ip" ] && [ -r "$d/status" ] || { echo "usage: $0 <client IPv4> [rounds] [port], mtkhnat loaded"; exit 2; }
+[ -n "$ip" ] && [ -r "$d/status" ] || { echo "usage: $0 <client IP> [rounds] [port], mtkhnat loaded"; exit 2; }
 
 # cpu bytes, port bytes, cpu packets, port unicast packets
 snap() {
@@ -42,7 +43,7 @@ while [ $n -lt "$rounds" ]; do
 	set -- $(snap); a=$1 b=$2 c=$4; sleep 2; set -- $(snap)
 	cpu=$((($1 - a) / 2048)); port=$((($2 - b) / 2048)); fast=$(($4 - c))
 	r0=$(stat revoked)
-	printf 'insert rule inet fw4 forward ip daddr %s counter drop comment "r3g-test"\ninsert rule inet fw4 forward ip saddr %s counter drop comment "r3g-test"\n' "$ip" "$ip" | nft -f - || exit 1
+	printf 'insert rule inet fw4 forward %s daddr %s counter drop comment "r3g-test"\ninsert rule inet fw4 forward %s saddr %s counter drop comment "r3g-test"\n' $fam "$ip" $fam "$ip" | nft -f - || exit 1
 	set -- $(snap); a=$3 b=$4; sleep 2; set -- $(snap)
 	hw=$((($4 - b) - ($3 - a)))
 	act=$(grep -c "[ >]$ip:" "$d/bindings")

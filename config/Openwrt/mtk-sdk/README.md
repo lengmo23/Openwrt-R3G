@@ -343,6 +343,14 @@ limit is set to 1492 bytes of IP, the native driver would let 1500 pass. Longer
 frames go to the CPU. Sessions with a smaller MTU stay in software. The PPE does
 not check the session ID of received frames.
 
+### IPv6 (not run on hardware yet)
+
+Routed TCP and UDP without extension headers, as IPV6_5T_ROUTE entries. V1 cannot
+translate IPv6, so any NAT66 or prefix translation stays in software. Same hooks,
+revocation and Wi-Fi handling as IPv4, also over PPPoE. `v1_test.c` compares
+entries and slot hash with the native encoder; no IPv6 slot has been read on an
+R3G yet. Link-local and multicast addresses are never bound.
+
 ### L2TP
 
 Not possible on MT7621. A V1 entry has fields for DS-Lite and 6RD tunnels only, no
@@ -378,8 +386,8 @@ table, no CAH_DBG reads or line locking, no FE_GLO_CFG writes.
 - Every nftables commit revokes everything, including dnsmasq or proxy nftset
   updates. Frequent updates cost throughput, not correctness.
 - A deleted conntrack can keep forwarding for up to about one second.
-- Conntrack accounting misses hardware packets. IPv6, VLAN and L2TP are not
-  accelerated.
+- Conntrack accounting misses hardware packets. NAT66, VLAN and L2TP are
+  not accelerated.
 
 ### Bench images
 
@@ -436,5 +444,8 @@ returns to software forwarding.
    LAN host `ping -M do -s 1472` must report "frag needed", and a bound UDP flow
    with 1500 byte packets must still arrive (fragmented). Redial: the old session
    ID never appears on the wire again.
-10. Unload and reload the module under load. Then 24 h mixed traffic.
+10. IPv6 on wan and on PPPoE, LAN 2, LAN 3 and Wi-Fi: `bindings` lists the
+   addresses, softirq load drops. Hop limit minus one, checksum unchanged. Then
+   `revoke-test.sh <IPv6 address>`, and change the delegated prefix.
+11. Unload and reload the module under load. Then 24 h mixed traffic.
    `quarantined` must stay 0. Any "PPE disabled until reboot" is a stop.

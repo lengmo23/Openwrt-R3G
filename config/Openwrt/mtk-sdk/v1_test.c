@@ -41,9 +41,15 @@ typedef u16 __be16;
 #define be16_to_cpu __builtin_bswap16
 #define ether_addr_copy(d, s) memcpy(d, s, 6)
 #define is_multicast_ether_addr(a) ((a)[0] & 1)
-struct mtk_soc_data { int offload_version; };
+struct mtk_soc_data { int offload_version, hash_offset; };
 struct mtk_eth { const struct mtk_soc_data *soc; };
 #define mtk_is_netsys_v2_or_greater(eth) ((void)(eth), 0)
+#define ffs __builtin_ffs
+static void ipv6_addr_be32_to_cpu(u32 *d, const u32 *s)
+{
+	for (int i = 0; i < 4; i++)
+		d[i] = be32_to_cpu(s[i]);
+}
 static u32 get_unaligned_be32(const u8 *p) { return (u32)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 static u16 get_unaligned_be16(const u8 *p) { return p[0] << 8 | p[1]; }
 #pragma GCC diagnostic push
@@ -109,6 +115,14 @@ static const struct r3g_flow flow = {
 	.smac = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 },
 	.dmac = { 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee }, .port = 1, .udp = 0, .dscp = 0 };
 
+/* Bytes chosen so that no two words are equal. */
+static const struct r3g_flow flow6 = {
+	.v6 = 1, .s6 = { 0x20010db8, 0x00010002, 0x0a0b0c0d, 0x11223344 },
+	.d6 = { 0x26064700, 0x00470808, 0x55667788, 0x99aabbcc },
+	.sport = 51234, .dport = 443, .new_sport = 51234, .new_dport = 443,
+	.smac = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 },
+	.dmac = { 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee }, .port = 1 };
+
 static struct r3g_ppe fresh(void)
 {
 	struct r3g_ppe p = { .table = dram, .count = N };
@@ -134,18 +148,32 @@ static struct r3g_ppe fresh(void)
 /* What mtk_flow_offload_replace() builds on MT7621 (offload_version 1). */
 static void native_entry(struct mtk_foe_entry *e, const struct r3g_flow *f)
 {
-	static const struct mtk_soc_data soc = { .offload_version = 1 };
+	static const struct mtk_soc_data soc = { .offload_version = 1, .hash_offset = 2 };
 	struct mtk_eth eth = { .soc = &soc };
 	u8 s[6], d[6];
+	u32 s6[4], d6[4];
 
 	memcpy(s, f->smac, 6);
 	memcpy(d, f->dmac, 6);
-	assert(!mtk_foe_entry_prepare(&eth, e, MTK_PPE_PKT_TYPE_IPV4_HNAPT,
-				      f->udp ? IPPROTO_UDP : IPPROTO_TCP, NR_GMAC1_PORT, s, d));
+	assert(!mtk_foe_entry_prepare(&eth, e, f->v6 ? MTK_PPE_PKT_TYPE_IPV6_ROUTE_5T :
+				      MTK_PPE_PKT_TYPE_IPV4_HNAPT, f->udp ? IPPROTO_UDP : IPPROTO_TCP,
+				      f->port == R3G_WIFI ? NR_PDMA_PORT : NR_GMAC1_PORT, s, d));
+	if (f->v6) {
+		ipv6_addr_be32_to_cpu(s6, f->s6);
+		ipv6_addr_be32_to_cpu(d6, f->d6);
+		assert(!mtk_foe_entry_set_ipv6_tuple(&eth, e, s6, be16_to_cpu(f->sport),
+						     d6, be16_to_cpu(f->dport)));
+		goto l2;
+	}
 	assert(!mtk_foe_entry_set_ipv4_tuple(&eth, e, 0, be32_to_cpu(f->sip), be16_to_cpu(f->sport),
 					     be32_to_cpu(f->dip), be16_to_cpu(f->dport)));
 	assert(!mtk_foe_entry_set_ipv4_tuple(&eth, e, 1, be32_to_cpu(f->new_sip), be16_to_cpu(f->new_sport),
 					     be32_to_cpu(f->new_dip), be16_to_cpu(f->new_dport)));
+l2:
+	/* The native table has 16384 entries, the vendor one 8192. */
+	assert((mtk_ppe_hash_entry(&eth, e) & 8191) == r3g_hash(f, 8192));
+	if (f->port == R3G_WIFI)
+		return;
 	/* Same order as mtk_flow_offload_replace(). */
 	if (f->sid)
 		assert(!mtk_foe_entry_set_pppoe(&eth, e, f->sid));
@@ -154,16 +182,16 @@ static void native_entry(struct mtk_foe_entry *e, const struct r3g_flow *f)
 
 static void encoding(void)
 {
-	for (int udp = 0; udp < 2; udp++)
+	for (int udp = 0; udp < 4; udp++)	/* 2, 3: IPv6 */
 		for (int port = 0; port <= 3; port++) {	/* 0: PPPoE on wan */
-			struct r3g_flow f = flow;
+			struct r3g_flow f = udp & 2 ? flow6 : flow;
 			struct foe_entry e;
 			struct mtk_foe_entry ref;
-			u32 a[20], b[20], ib2 = 4;
+			u32 a[20], b[20], ib2 = f.v6 ? 14 : 4;
 
 			f.port = port ? port : 1;
 			f.sid = port ? 0 : 0x1234;
-			f.udp = udp;
+			f.udp = udp & 1;
 			r3g_fill(&e, &f, 0x12345);
 			native_entry(&ref, &f);
 			memcpy(a, &e, sizeof(a));
@@ -268,10 +296,90 @@ static void hashing(void)
 		{ 1850, 0x65430830, 0xc0a86496, 22830, 56542 } };
 
 	for (u32 i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
-		u32 h = r3g_hash(seen[i].sip, seen[i].dip, seen[i].sport, seen[i].dport, 8192);
+		struct r3g_flow f = { .sip = seen[i].sip, .dip = seen[i].dip,
+				      .sport = seen[i].sport, .dport = seen[i].dport };
+		u32 h = r3g_hash(&f, 8192);
 
 		assert(!(h & 1) && (h | 1) == (seen[i].slot | 1));
 	}
+}
+
+static void ipv6(void)
+{
+	static const u8 head[] = { 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55,
+		0x86, 0xdd, 0x60, 0, 0, 0, 0, 20, 6, 63 };
+	/* dmac, type, version, next header, both ends of the addresses, ports */
+	static const u8 checked[] = { 0, 12, 13, 14, 20, 22, 25, 34, 37, 38, 41, 50, 53, 54, 55, 56, 57 };
+	struct r3g_flow f = flow6, r, back;
+	struct mtk_foe_entry ref;
+	struct foe_entry e;
+	u8 p[62], q[66];
+	u32 a[20], b[20];
+
+	/* To the CPU for the AP, as the native entry plus the SDK's VLAN mark. */
+	f.port = R3G_WIFI;
+	r3g_fill(&e, &f, 0);
+	assert(e.ipv6_5t_route.vlan1 == 2 && e.bfib1.vpm == 1 && e.bfib1.vlan_layer == 1);
+	e.ipv6_5t_route.vlan1 = e.bfib1.vpm = e.bfib1.vlan_layer = 0;
+	native_entry(&ref, &f);
+	memcpy(a, &e, sizeof(a));
+	memcpy(b, &ref, sizeof(b));
+	assert((a[14] ^ b[14]) == (0x3fU ^ 0x1fU) << 18);
+	a[14] = b[14];
+	assert(!memcmp(a, b, sizeof(a)));
+
+	memset(p, 0, sizeof(p));
+	memcpy(p, head, sizeof(head));
+	for (int i = 0; i < 16; i++) {
+		p[22 + i] = f.s6[i / 4] >> (24 - i % 4 * 8);
+		p[38 + i] = f.d6[i / 4] >> (24 - i % 4 * 8);
+	}
+	memcpy(p + 54, "\xc8\x22\x01\xbb", 4);
+	assert(r3g_wifi_match(p, sizeof(p), &f) == 14 && !r3g_wifi_match(p, sizeof(p) - 1, &f));
+	assert(!r3g_wifi_match(p, sizeof(p), &flow));
+	for (u32 i = 0; i < sizeof(checked); i++) {
+		p[checked[i]] ^= 0x10;
+		assert(!r3g_wifi_match(p, sizeof(p), &f));
+		p[checked[i]] ^= 0x10;
+	}
+	memcpy(q, p, 12);
+	memcpy(q + 12, "\x81\x00\x00\x02", 4);
+	memcpy(q + 16, p + 12, sizeof(p) - 12);
+	assert(r3g_wifi_match(q, sizeof(q), &f) == 18);
+
+	/* Every bit of the key counts, in the table and in the lookup. */
+	r3g_fill(&e, &f, 1);
+	assert(r3g_same_tuple(&e, &f, BIND) && r3g_same_key(&f, &flow6));
+	assert(!r3g_same_tuple(&e, &flow, BIND) && !r3g_same_key(&f, &flow));
+	for (int i = 0; i < 10; i++) {
+		r = f;
+		if (i < 4)
+			r.s6[i] ^= 1;
+		else if (i < 8)
+			r.d6[i - 4] ^= 1;
+		else if (i == 8)
+			r.sport ^= 1;
+		else
+			r.dport ^= 1;
+		assert(!r3g_same_tuple(&e, &r, BIND) && !r3g_same_key(&r, &f));
+	}
+	r3g_reverse(&r, &f);
+	r.new_sport = r.sport;
+	r.new_dport = r.dport;
+	r3g_reverse(&back, &r);
+	assert(r.sport == 443 && r.s6[0] == f.d6[0] && !r3g_same_key(&r, &f) && r3g_same_key(&back, &f));
+
+	/* IPv4: the reverse of a download is what the client sends. */
+	f = (struct r3g_flow){ .sip = 1, .dip = 2, .new_sip = 3, .new_dip = 4,
+			       .sport = 5, .dport = 6, .new_sport = 7, .new_dport = 8 };
+	r3g_reverse(&r, &f);
+	assert(r.sip == 4 && r.dip == 3 && r.sport == 8 && r.dport == 7 && !r.v6);
+	back = r;
+	back.dip ^= 1;
+	assert(!r3g_same_key(&back, &r));
+	back = r;
+	back.udp ^= 1;
+	assert(!r3g_same_key(&back, &r));
 }
 
 static void place(void)
@@ -450,6 +558,7 @@ int main(void)
 	wifi_encoding();
 	wifi_frames();
 	hashing();
+	ipv6();
 	place();
 	soft_erase();
 	repeats();

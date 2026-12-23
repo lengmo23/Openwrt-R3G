@@ -21,10 +21,13 @@
 #include <linux/if_arp.h>
 #include <linux/if_bridge.h>
 #include <linux/netfilter_bridge.h>
+#include <linux/netfilter_ipv6.h>
 #include <linux/seq_file.h>
 #include <net/arp.h>
 #include <net/gso.h>
 #include <net/ip.h>
+#include <net/ip6_fib.h>
+#include <net/ipv6.h>
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_extend.h>
@@ -73,6 +76,7 @@ struct r3g_binding {
 	bool hit;
 	bool dead;		/* being revoked: feed the PPE no more */
 	u32 seq, ack;
+	u32 cookie;		/* of an IPv6 route */
 	unsigned int probes;
 	unsigned long probed;
 	struct rcu_head rcu;
@@ -222,7 +226,7 @@ static bool r3g_still_valid(const struct r3g_binding *b)
 	if (b->up && !READ_ONCE(wifi_up))
 		return false;
 
-	if (!r3g_ct_ok(b->ct) || !dst_check(b->dst, 0) ||
+	if (!r3g_ct_ok(b->ct) || !dst_check(b->dst, b->cookie) ||
 	    !netif_running(b->dst->dev) || !netif_carrier_ok(b->dst->dev))
 		return false;
 	if (!b->neigh)
@@ -358,7 +362,7 @@ static bool r3g_wifi_rx(struct sk_buff *skb, const struct mtk_rx_dma_v2 *rxd)
 	}
 	skb_reset_mac_header(skb);
 	skb_set_network_header(skb, ETH_HLEN);
-	skb->protocol = htons(ETH_P_IP);
+	skb->protocol = htons(b->flow.v6 ? ETH_P_IPV6 : ETH_P_IP);
 	skb->ip_summed = CHECKSUM_NONE;
 	skb->dev = b->ap;
 	count(S_WIFI_TX);
@@ -374,6 +378,7 @@ drop:
 static void r3g_gc_work(struct work_struct *work)
 {
 	static int silent;
+	struct r3g_flow back;
 	bool hit = false;
 	u32 slot = 0;
 
@@ -413,9 +418,10 @@ static void r3g_gc_work(struct work_struct *work)
 				WRITE_ONCE(b->ct->timeout, nfct_time_stamp + b->timeout);
 			}
 			/* One upload attempt per flow and second. */
-			if (b->ap && READ_ONCE(wifi_up))
-				set_bit(r3g_hash(b->flow.new_dip, b->flow.new_sip, b->flow.new_dport,
-						 b->flow.new_sport, ppe.count), want);
+			if (b->ap && READ_ONCE(wifi_up)) {
+				r3g_reverse(&back, &b->flow);
+				set_bit(r3g_hash(&back, ppe.count), want);
+			}
 		}
 		spin_unlock_bh(&r3g_lock);
 		rcu_read_unlock();
@@ -431,6 +437,60 @@ static void r3g_gc_work(struct work_struct *work)
 	bitmap_zero(stale, DEF_ETRY_NUM);
 	spin_unlock_bh(&r3g_lock);
 	schedule_delayed_work(&r3g_gc, HZ);
+}
+
+static void r3g_addr(u32 *out, const struct in6_addr *in)
+{
+	int i;
+
+	for (i = 0; i < 4; i++)
+		out[i] = ntohl(in->s6_addr32[i]);
+}
+
+/* IPv6 is routed only: any translation, prefix or port, stays in software. */
+static bool r3g_parse6(const struct sk_buff *skb, const struct nf_conn *ct,
+		       enum ip_conntrack_info info, struct r3g_flow *f)
+{
+	enum ip_conntrack_dir dir = CTINFO2DIR(info);
+	const struct nf_conntrack_tuple *in = &ct->tuplehash[dir].tuple;
+	const struct nf_conntrack_tuple *out = &ct->tuplehash[!dir].tuple;
+	int off = skb_network_offset(skb);
+	const struct ipv6hdr *ip;
+	struct ipv6hdr iph;
+	const struct tcphdr *th;
+	struct tcphdr tcph;
+	const __be16 *ports;
+	__be16 _ports[2];
+
+	ip = skb_header_pointer(skb, off, sizeof(iph), &iph);
+	if (!ip || ip->version != 6 || ip->hop_limit <= 1 || nf_ct_l3num(ct) != AF_INET6 ||
+	    (READ_ONCE(ct->status) & IPS_NAT_MASK) || ip->nexthdr != nf_ct_protonum(ct) ||
+	    !(ipv6_addr_type(&ip->saddr) & IPV6_ADDR_UNICAST) ||
+	    !(ipv6_addr_type(&ip->daddr) & IPV6_ADDR_UNICAST) ||
+	    ((ipv6_addr_type(&ip->saddr) | ipv6_addr_type(&ip->daddr)) & IPV6_ADDR_LINKLOCAL))
+		return false;
+	if (ip->nexthdr == IPPROTO_TCP) {
+		th = skb_header_pointer(skb, off + sizeof(iph), sizeof(tcph), &tcph);
+		if (!th || th->syn || th->fin || th->rst)
+			return false;
+	} else if (ip->nexthdr != IPPROTO_UDP) {
+		return false;
+	}
+	ports = skb_header_pointer(skb, off + sizeof(iph), sizeof(_ports), _ports);
+	if (!ports ||
+	    !ipv6_addr_equal(&ip->saddr, &in->src.u3.in6) || !ipv6_addr_equal(&ip->saddr, &out->dst.u3.in6) ||
+	    !ipv6_addr_equal(&ip->daddr, &in->dst.u3.in6) || !ipv6_addr_equal(&ip->daddr, &out->src.u3.in6) ||
+	    ports[0] != in->src.u.all || ports[0] != out->dst.u.all ||
+	    ports[1] != in->dst.u.all || ports[1] != out->src.u.all)
+		return false;
+	f->v6 = 1;
+	r3g_addr(f->s6, &ip->saddr);
+	r3g_addr(f->d6, &ip->daddr);
+	f->sport = f->new_sport = ntohs(ports[0]);
+	f->dport = f->new_dport = ntohs(ports[1]);
+	f->udp = ip->nexthdr == IPPROTO_UDP;
+	f->dscp = ipv6_get_dsfield(ip);
+	return true;
 }
 
 static bool r3g_parse(const struct sk_buff *skb, const struct nf_conn *ct,
@@ -509,13 +569,42 @@ static bool r3g_slot_ok(u32 slot, const struct r3g_binding *b)
 	return !e.bfib1.sta && (e.bfib1.state == INVALID || e.bfib1.state == UNBIND);
 }
 
-static bool r3g_is_flow(const struct r3g_binding *b, const struct iphdr *ip, const __be16 *ports)
+/* The five-tuple of a plain TCP or UDP packet, and the TCP payload length. */
+static bool r3g_key(struct sk_buff *skb, bool v6, struct r3g_flow *f,
+		    const struct tcphdr **thp, int *len)
 {
-	const struct r3g_flow *f = &b->flow;
+	int hl = v6 ? sizeof(struct ipv6hdr) : sizeof(struct iphdr);
+	const struct iphdr *ip = ip_hdr(skb);
+	const struct tcphdr *th;
+	const __be16 *ports;
+	int proto;
 
-	return f->sip == ntohl(ip->saddr) && f->dip == ntohl(ip->daddr) &&
-	       f->sport == ntohs(ports[0]) && f->dport == ntohs(ports[1]) &&
-	       f->udp == (ip->protocol == IPPROTO_UDP);
+	if (v6 ? ipv6_hdr(skb)->hop_limit <= 1 :
+		 ip->ihl != 5 || ip->ttl <= 1 || ip_is_fragment(ip))
+		return false;
+	proto = v6 ? ipv6_hdr(skb)->nexthdr : ip->protocol;
+	if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) ||
+	    !pskb_may_pull(skb, hl + (proto == IPPROTO_TCP ? sizeof(*th) : sizeof(struct udphdr))))
+		return false;
+	memset(f, 0, sizeof(*f));
+	f->v6 = v6;
+	f->udp = proto == IPPROTO_UDP;
+	if (v6) {
+		r3g_addr(f->s6, &ipv6_hdr(skb)->saddr);
+		r3g_addr(f->d6, &ipv6_hdr(skb)->daddr);
+	} else {
+		f->sip = ntohl(ip_hdr(skb)->saddr);
+		f->dip = ntohl(ip_hdr(skb)->daddr);
+	}
+	ports = (const __be16 *)(skb_network_header(skb) + hl);
+	f->sport = ntohs(ports[0]);
+	f->dport = ntohs(ports[1]);
+	*thp = NULL;
+	if (f->udp)
+		return true;
+	*thp = th = (const struct tcphdr *)ports;
+	*len = (int)skb->len - hl - th->doff * 4;
+	return !th->syn && !th->fin && !th->rst && th->doff >= 5 && *len >= 0;
 }
 
 static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
@@ -531,15 +620,18 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 	struct nf_conn *ct;
 	struct rtable *rt;
 	__be32 nexthop;
+	bool v6 = state->pf == NFPROTO_IPV6;
 
 	if (!mac || rx->conduit != mac->ifindex || !v1_usable(slot, ppe.count) ||
 	    FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rx->rxd4) != HIT_UNBIND_RATE_REACH ||
-	    skb->protocol != htons(ETH_P_IP) || skb->mark || skb->encapsulation ||
+	    skb->protocol != htons(v6 ? ETH_P_IPV6 : ETH_P_IP) || skb->mark || skb->encapsulation ||
 	    skb_vlan_tag_present(skb) || skb_sec_path(skb) || r3g_from_br_nf(skb) ||
-	    !(IPCB(skb)->flags & IPSKB_FORWARDED) || (IPCB(skb)->flags & IPSKB_DOREDIRECT) ||
+	    /* ip6_forward() leaves no mark. Own packets have a socket. */
+	    (v6 ? !!skb->sk :
+		  (IPCB(skb)->flags & (IPSKB_FORWARDED | IPSKB_DOREDIRECT)) != IPSKB_FORWARDED) ||
 	    /* GRO aggregates plain segments: the first header is still exact. */
 	    (skb_is_gso(skb) && (skb_shinfo(skb)->gso_type &
-				 ~(SKB_GSO_TCPV4 | SKB_GSO_UDP_L4 | SKB_GSO_TCP_ECN |
+				 ~(SKB_GSO_TCPV4 | SKB_GSO_TCPV6 | SKB_GSO_UDP_L4 | SKB_GSO_TCP_ECN |
 				   SKB_GSO_TCP_FIXEDID | SKB_GSO_DODGY)))) {
 		count(S_PACKET);
 		return;
@@ -557,23 +649,29 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 		count(S_ROUTE);
 		return;
 	}
-	rt = dst_rtable(dst);
-	if (rt->rt_type != RTN_UNICAST || rt->rt_gw_family == AF_INET6) {
+	rt = v6 ? NULL : dst_rtable(dst);
+	if (v6 ? dst->error || (dst_rt6_info(dst)->rt6i_flags &
+				(RTF_REJECT | RTF_LOCAL | RTF_ANYCAST)) :
+		 rt->rt_type != RTN_UNICAST || rt->rt_gw_family == AF_INET6) {
 		count(S_ROUTE);
 		return;
 	}
 	b = kzalloc(sizeof(*b), GFP_ATOMIC);
 	if (!b)
 		return;
-	if (!r3g_parse(skb, ct, info, &b->flow)) {
+	if (!(v6 ? r3g_parse6(skb, ct, info, &b->flow) : r3g_parse(skb, ct, info, &b->flow))) {
 		count(S_PACKET);
 		goto free;
 	}
 	if (dst->dev->type == ARPHRD_PPP) {
 		b->flow.port = r3g_pppoe(dst->dev, &b->flow);
 	} else {
-		nexthop = rt_nexthop(rt, ip_hdr(skb)->daddr);
-		n = neigh_lookup(&arp_tbl, &nexthop, dst->dev);
+		if (v6) {
+			n = dst_neigh_lookup(dst, &ipv6_hdr(skb)->daddr);
+		} else {
+			nexthop = rt_nexthop(rt, ip_hdr(skb)->daddr);
+			n = neigh_lookup(&arp_tbl, &nexthop, dst->dev);
+		}
 		if (!n) {
 			count(S_ROUTE);
 			goto free;
@@ -599,6 +697,8 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 	b->ct = ct;
 	b->dst = dst;
 	b->neigh = n;
+	if (v6)
+		b->cookie = rt6_get_cookie(dst_rt6_info(dst));
 	b->timeout = nf_ct_expires(ct);
 
 	if (!spin_trylock(&r3g_lock))
@@ -683,8 +783,7 @@ static unsigned int r3g_prerouting(void *priv, struct sk_buff *skb,
 	struct r3g_rx_snapshot *rx;
 	const struct tcphdr *th;
 	struct r3g_binding *b;
-	const struct iphdr *ip;
-	const __be16 *ports;
+	struct r3g_flow key;
 	struct sk_buff *copy;
 	int i, mtu, len = 0;
 	u32 slot, epoch;
@@ -696,34 +795,21 @@ static unsigned int r3g_prerouting(void *priv, struct sk_buff *skb,
 	    skb_mac_offset(skb) != -ETH_HLEN || skb_ext_exist(skb, SKB_EXT_R3G_RX) ||
 	    r3g_from_br_nf(skb))
 		return NF_ACCEPT;
-	ip = ip_hdr(skb);
-	if (ip->ihl != 5 || ip->ttl <= 1 || ip_is_fragment(ip) ||
-	    (ip->protocol != IPPROTO_TCP && ip->protocol != IPPROTO_UDP) ||
-	    !pskb_may_pull(skb, sizeof(*ip) + (ip->protocol == IPPROTO_TCP ? sizeof(*th) :
-					       sizeof(struct udphdr))))
+	if (!r3g_key(skb, state->pf == NFPROTO_IPV6, &key, &th, &len))
 		return NF_ACCEPT;
-	ip = ip_hdr(skb);
-	ports = (const __be16 *)(ip + 1);
-	th = (const struct tcphdr *)ports;
-	if (ip->protocol == IPPROTO_TCP) {
-		len = ntohs(ip->tot_len) - sizeof(*ip) - th->doff * 4;
-		if (th->syn || th->fin || th->rst || th->doff < 5 || len < 0)
-			return NF_ACCEPT;
-	}
-	slot = r3g_hash(ntohl(ip->saddr), ntohl(ip->daddr), ntohs(ports[0]), ntohs(ports[1]),
-			ppe.count);
+	slot = r3g_hash(&key, ppe.count);
 	/* Before the lookup and the ruleset, as for the hardware snapshot. */
 	epoch = atomic_read(&r3g_rx_epoch);
 	smp_rmb();
 	for (i = 0; i < 2; i++) {
 		b = rcu_dereference(binds[slot + i]);
-		if (!b || !b->up || READ_ONCE(b->dead) || !r3g_is_flow(b, ip, ports))
+		if (!b || !b->up || READ_ONCE(b->dead) || !r3g_same_key(&b->flow, &key))
 			continue;
 		/* The PPE would return an oversized frame from no known port. */
 		mtu = dst_mtu(b->dst);
 		if (skb_is_gso(skb) ? !skb_gso_validate_network_len(skb, mtu) : skb->len > mtu)
 			return NF_ACCEPT;
-		if (ip->protocol == IPPROTO_TCP) {
+		if (th) {
 			if (!b->probes) {
 				b->seq = ntohl(th->seq);
 				b->ack = ~ntohl(th->ack_seq);
@@ -776,6 +862,16 @@ static const struct nf_hook_ops r3g_hooks[] = {
 		.pf = NFPROTO_IPV4,
 		.hooknum = NF_INET_PRE_ROUTING,
 		.priority = NF_IP_PRI_FIRST,
+	}, {
+		.hook = r3g_postrouting,
+		.pf = NFPROTO_IPV6,
+		.hooknum = NF_INET_POST_ROUTING,
+		.priority = NF_IP6_PRI_LAST,
+	}, {
+		.hook = r3g_prerouting,
+		.pf = NFPROTO_IPV6,
+		.hooknum = NF_INET_PRE_ROUTING,
+		.priority = NF_IP6_PRI_FIRST,
 	},
 };
 
@@ -871,9 +967,21 @@ static int bindings_show(struct seq_file *m, void *v)
 		const struct r3g_flow *f = &binds[slot]->flow;
 		__be32 a[4] = { htonl(f->sip), htonl(f->dip), htonl(f->new_sip), htonl(f->new_dip) };
 
-		seq_printf(m, "%u %s %pI4:%u>%pI4:%u nat %pI4:%u>%pI4:%u port %u sid %u ib1 %08x%s%s%s\n",
-			   slot, f->udp ? "udp" : "tcp", &a[0], f->sport, &a[1], f->dport,
-			   &a[2], f->new_sport, &a[3], f->new_dport, f->port, f->sid,
+		__be32 s[4], d[4];
+		int i;
+
+		for (i = 0; i < 4; i++) {
+			s[i] = htonl(f->s6[i]);
+			d[i] = htonl(f->d6[i]);
+		}
+		seq_printf(m, "%u %s ", slot, f->udp ? "udp" : "tcp");
+		if (f->v6)
+			seq_printf(m, "%pI6c:%u>%pI6c:%u nat %pI6c:%u>%pI6c:%u", s, f->sport,
+				   d, f->dport, s, f->sport, d, f->dport);
+		else
+			seq_printf(m, "%pI4:%u>%pI4:%u nat %pI4:%u>%pI4:%u", &a[0], f->sport,
+				   &a[1], f->dport, &a[2], f->new_sport, &a[3], f->new_dport);
+		seq_printf(m, " port %u sid %u ib1 %08x%s%s%s\n", f->port, f->sid,
 			   READ_ONCE(ppe.table[slot].info_blk1),
 			   binds[slot]->ap ? " " : "", binds[slot]->ap ? binds[slot]->ap->name : "",
 			   !binds[slot]->up ? "" : binds[slot]->hit ? " from-wifi" : " from-wifi-probing");
