@@ -61,12 +61,14 @@ jobs:
       - name: Install pinned official feeds and resolve bench configuration
         run: |
           cd openwrt
-          ./scripts/feeds update packages 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
+          ./scripts/feeds update packages luci 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
           test "$(git -C feeds/packages rev-parse HEAD)" = 68f46d5b72031fee03fb43cce1ec09899c4e7dc2
-          ./scripts/feeds install iperf3 conntrack-tools 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
+          test "$(git -C feeds/luci rev-parse HEAD)" = 4574ce50db23612dffab7edd4ea2c3ac4bdc72c6
+          { ./scripts/feeds install -a -p packages; ./scripts/feeds install -a -p luci; } 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
           cp -a "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/package/r3g-hnat" package/kernel/
           cp "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" .config
           install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/OP251207-defaults.sh" files/etc/uci-defaults/99-r3g-defaults
+          install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/99-r3g-bench" files/etc/uci-defaults/99-r3g-bench
           make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/defconfig.log"
           cp .config "$GITHUB_WORKSPACE/build-logs/resolved.config"
           grep '=y$' "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" | while read -r opt; do
@@ -139,6 +141,11 @@ jobs:
           tree="${root[0]}"
           mod=("$tree"/lib/modules/*/mtkhnat.ko)
           test -s "${mod[0]}"
+          # Chinese LuCI with its firmware upgrade page and what sysupgrade needs.
+          for f in usr/lib/lua/luci/i18n/base.zh-cn.lmo www/luci-static/resources/view/system/flash.js \
+                   etc/uci-defaults/99-r3g-bench sbin/sysupgrade lib/upgrade/nand.sh lib/upgrade/platform.sh; do
+            test -s "$tree/$f"
+          done
           # Step 1 of the bench plan needs a boot without the module.
           if grep -rq mtkhnat "$tree/etc/modules.d" "$tree/etc/modules-boot.d" 2>/dev/null; then exit 1; fi
           test "$(stat -c %a "$tree/etc/shadow")" = 600
@@ -166,7 +173,7 @@ jobs:
           test "$(tar xOf "$base-sysupgrade.bin" sysupgrade-xiaomi_mi-router-3g/root | head -c 4)" = hsqs
           "$GITHUB_WORKSPACE/openwrt/staging_dir/host/bin/fwtool" -i "$RUNNER_TEMP/meta.json" "$base-sysupgrade.bin"
           grep -F '"xiaomi,mi-router-3g"' "$RUNNER_TEMP/meta.json"
-          for p in kmod-r3g-hnat iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq; do
+          for p in kmod-r3g-hnat iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq luci-base luci-mod-system luci-i18n-base-zh-cn uhttpd rpcd ubi-utils fwtool mtd; do
             grep -E "^${p}[[:space:]]" "$mf"
           done
           python3 - "$img" "$base-kernel1.bin" <<'PY'

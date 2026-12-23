@@ -314,7 +314,8 @@ passed, do not use them as a gateway on a public network. Back up the factory
 partition (radio calibration, MAC addresses) and the full flash first.
 
 LAN is 192.168.5.1/24 with SSH, stock firewall with WAN rejecting input, iperf3,
-tcpdump, conntrack and ethtool. No LuCI, Wi-Fi, Full Cone or proxies. The
+tcpdump, conntrack and ethtool, plus Chinese LuCI including its firmware
+upgrade page. No Wi-Fi, Full Cone or proxies. The
 initial root password comes from the `R3G_PASSWORD` secret. Change it after the
 first login. `mtkhnat` is included but never loaded at boot, so a reboot always
 returns to software forwarding.

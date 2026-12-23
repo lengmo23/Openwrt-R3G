@@ -1,0 +1,3 @@
+#!/bin/sh
+# Chinese web interface on the bench images.
+uci set luci.main.lang='zh_cn' && uci commit luci
