@@ -1,0 +1,50 @@
+--- a/hnat.c
++++ b/hnat.c
+@@ -1519,6 +1519,21 @@
+ 	/* disable caching */
+ 	__hnat_cache_ebl(ppe_id, 0);
+ 
++	/* flush cache has to be ahead of hnat disable --*/
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, PPE_EN, 0);
++
++	/* disable scan mode and keep-alive */
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, 0);
++	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, KA_CFG, 0);
++
++	/* Never recycle coherent storage while PPE may still own it.
++	 * Quarantine until a board reset. This intentionally leaks on timeout.
++	 */
++	if (ppe_busy_wait(ppe_id)) {
++		dev_crit(hnat_priv->dev, "PPE busy: retaining DMA tables, reboot required\n");
++		return;
++	}
++
+ 	if (hnat_priv->foe_table_cpu[ppe_id]) {
+ 		entry = hnat_priv->foe_table_cpu[ppe_id];
+ 		end = hnat_priv->foe_table_cpu[ppe_id] + hnat_priv->foe_etry_num;
+@@ -1527,15 +1542,6 @@
+ 			entry++;
+ 		}
+ 	}
+-
+-	/* flush cache has to be ahead of hnat disable --*/
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, PPE_EN, 0);
+-
+-	/* disable scan mode and keep-alive */
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, 0);
+-	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, KA_CFG, 0);
+-
+-	ppe_busy_wait(ppe_id);
+ 
+ 	/* disable FOE */
+ 	cr_clr_bits(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG,
+@@ -1689,6 +1695,9 @@
+ 	u32 foe_table_sz, foe_mib_tb_sz, ppe_id = 0;
+ 	int i;
+ 
++	if (ppe_busy_wait(0))
++		return -ETIMEDOUT;
++
+ 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
+ 	hnat_neigh_update_cleanup();
+ 

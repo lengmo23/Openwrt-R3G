@@ -11,6 +11,15 @@
 
 #define SLOT_BITS 9
 static struct r3g_slot slots[1 << SLOT_BITS];
+/* ppe_lock -> slot_lock only. No reverse lookup into driver or MMIO. */
+struct binding {
+	unsigned long cookie;
+	u64 serial;
+	u32 epoch;
+};
+static struct binding bindings[MTK_PPE_ENTRIES];
+static unsigned int mapped, cleared, lost, stale;
+extern atomic_t r3g_rx_users;
 static DEFINE_SPINLOCK(slot_lock);
 static unsigned int added, removed, skipped, flushed, incompatible, active;
 
@@ -50,7 +59,31 @@ static int flow_event(struct notifier_block *nb, unsigned long type, void *ptr)
 	struct r3g_slot *slot = &slots[hash_long(ev->cookie, SLOT_BITS)];
 
 	spin_lock_bh(&slot_lock);
-	if (type == R3G_REVOKE) {
+	if (type == R3G_MAP || type == R3G_CLEAR || type == R3G_LOST) {
+		struct binding *b;
+
+		if (ev->index >= ARRAY_SIZE(bindings) || !ev->serial ||
+		    ev->epoch != atomic_read(&r3g_rx_epoch) || (ev->epoch & 1)) {
+			stale++;
+			goto done;
+		}
+		b = &bindings[ev->index];
+		if (type == R3G_MAP) {
+			if (b->serial)
+				lost++;
+			*b = (struct binding){ ev->cookie, ev->serial, ev->epoch };
+			mapped++;
+		} else if (b->cookie == ev->cookie && b->serial == ev->serial &&
+			   b->epoch == ev->epoch) {
+			*b = (struct binding){};
+			if (type == R3G_CLEAR)
+				cleared++;
+			else
+				lost++;
+		} else {
+			stale++;
+		}
+	} else if (type == R3G_REVOKE) {
 		if (r3g_forget(slot, ev->cookie)) {
 			removed++;
 			active--;
@@ -66,6 +99,7 @@ static int flow_event(struct notifier_block *nb, unsigned long type, void *ptr)
 			skipped++;
 		}
 	}
+done:
 	spin_unlock_bh(&slot_lock);
 	return NOTIFY_DONE;
 }
@@ -77,6 +111,7 @@ static void invalidate_slots(bool link_change)
 	if (link_change)
 		atomic_add(2, &r3g_rx_epoch);
 	memset(slots, 0, sizeof(slots));
+	memset(bindings, 0, sizeof(bindings));
 	flushed += active;
 	active = 0;
 	spin_unlock_bh(&slot_lock);
@@ -119,8 +154,10 @@ static int __init lifecycle_init(void)
 	if (err)
 		goto unlink;
 	err = atomic_notifier_chain_register(&r3g_flow_events, &flows);
-	if (!err)
+	if (!err) {
+		atomic_inc(&r3g_rx_users);
 		return 0;
+	}
 	blocking_notifier_chain_unregister(&r3g_fe_reset_chain, &reset);
 unlink:
 	unregister_netdevice_notifier(&links);
@@ -129,11 +166,13 @@ unlink:
 
 static void __exit lifecycle_exit(void)
 {
+	atomic_dec(&r3g_rx_users);
 	atomic_notifier_chain_unregister(&r3g_flow_events, &flows);
 	blocking_notifier_chain_unregister(&r3g_fe_reset_chain, &reset);
 	unregister_netdevice_notifier(&links);
 	synchronize_net();
 	invalidate_slots(false);
+	pr_info("R3G map=%u clear=%u lost=%u stale=%u\n", mapped, cleared, lost, stale);
 	pr_info("R3G lifecycle add=%u revoke=%u flush=%u skip=%u mismatch=%u\n",
 		added, removed, flushed, skipped, incompatible);
 }

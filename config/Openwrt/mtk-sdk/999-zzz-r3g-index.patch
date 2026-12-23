@@ -1,0 +1,108 @@
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.h
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.h
+@@ -304,6 +304,8 @@
+ 	struct mtk_foe_entry data;
+ 	struct rhash_head node;
+ 	unsigned long cookie;
++	u32 r3g_epoch;
++	u64 r3g_serial;
+ 	u64 prev_packets, prev_bytes;
+ 	u64 packets, bytes;
+ };
+--- a/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe_offload.c
+@@ -501,6 +501,17 @@
+ 		return -ENOMEM;
+ 
+ 	entry->cookie = f->cookie;
++	if (eth->soc->offload_version == 1 && eth->soc->ppe_num == 1 &&
++	    !ppe_index && wed_index < 0 && odev &&
++	    offload_type == MTK_PPE_PKT_TYPE_IPV4_HNAPT &&
++	    (l4proto == IPPROTO_TCP || l4proto == IPPROTO_UDP) &&
++	    !data.vlan.num && !data.pppoe.num) {
++		struct net_device *master = odev;
++		int port = mtk_flow_get_dsa_port(&master);
++
++		if (master == eth->netdev[0] && port >= 1 && port <= 3)
++			entry->r3g_epoch = epoch;
++	}
+ 	memcpy(&entry->data, &foe, sizeof(entry->data));
+ 	entry->wed_index = wed_index;
+ 	entry->ppe_index = ppe_index;
+--- a/drivers/net/ethernet/mediatek/mtk_ppe.c
++++ b/drivers/net/ethernet/mediatek/mtk_ppe.c
+@@ -16,8 +16,55 @@
+ #include "mtk_eth_soc.h"
+ #include "mtk_ppe.h"
+ #include "mtk_ppe_regs.h"
++#include "r3g_audit.h"
+ 
+ static DEFINE_SPINLOCK(ppe_lock);
++
++/* Native owner only. Never derive a slot from a cookie. Under ppe_lock,
++ * the entry is still alive and neither hash nor serial can change. */
++static u64 r3g_serial;
++static void r3g_unmap(struct mtk_flow_entry *entry, bool cleared)
++{
++	struct r3g_flow_event ev = {};
++
++	lockdep_assert_held(&ppe_lock);
++	if (!entry->r3g_serial)
++		return;
++	ev.cookie = entry->cookie;
++	ev.serial = entry->r3g_serial;
++	ev.epoch = entry->r3g_epoch;
++	ev.index = entry->hash;
++	entry->r3g_serial = 0;
++	atomic_notifier_call_chain(&r3g_flow_events,
++				   cleared ? R3G_CLEAR : R3G_LOST, &ev);
++}
++
++static void r3g_map(struct mtk_ppe *ppe, struct mtk_flow_entry *entry,
++		    struct sk_buff *skb, u16 hash)
++{
++	const struct r3g_rx_snapshot *rx;
++	struct r3g_flow_event ev = {};
++
++	lockdep_assert_held(&ppe_lock);
++	if (!entry->r3g_epoch || r3g_serial == U64_MAX)
++		return;
++	rx = skb_ext_find(skb, SKB_EXT_R3G_RX);
++	if (!rx || rx->epoch != entry->r3g_epoch || (rx->epoch & 1) ||
++	    rx->epoch != atomic_read(&r3g_rx_epoch) ||
++	    !ppe->eth->netdev[0] || rx->conduit != ppe->eth->netdev[0]->ifindex ||
++	    rx->ingress < 1 || rx->ingress > 3 ||
++	    (rx->rxd4 & MTK_RXD4_FOE_ENTRY) != hash ||
++	    FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rx->rxd4) !=
++		    MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
++		return;
++	entry->r3g_serial = ++r3g_serial;
++	ev.cookie = entry->cookie;
++	ev.serial = entry->r3g_serial;
++	ev.epoch = rx->epoch;
++	ev.index = hash;
++	ev.port = rx->ingress;
++	atomic_notifier_call_chain(&r3g_flow_events, R3G_MAP, &ev);
++}
+ 
+ static const struct rhashtable_params mtk_flow_l2_ht_params = {
+ 	.head_offset = offsetof(struct mtk_flow_entry, l2_node),
+@@ -537,6 +584,7 @@
+ 		dma_wmb();
+ 		mtk_ppe_cache_clear(ppe);
+ 	}
++	r3g_unmap(entry, set_state && entry->hash != 0xffff);
+ 	entry->hash = 0xffff;
+ 
+ 	if (entry->type != MTK_FLOW_TYPE_L2_SUBFLOW)
+@@ -810,8 +858,10 @@
+ 			continue;
+ 		}
+ 
++		r3g_unmap(entry, false);
+ 		entry->hash = hash;
+ 		__mtk_foe_entry_commit(ppe, &entry->data, hash);
++		r3g_map(ppe, entry, skb, hash);
+ 		found = true;
+ 	}
+ 

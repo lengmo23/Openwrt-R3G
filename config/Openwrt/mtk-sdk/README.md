@@ -184,3 +184,45 @@ Check blocked flows stay blocked and counters balance across all events.
 The observer counters alone cannot correlate packets to authorized flows.
 A production handoff still needs explicit rule provenance, exclusive
 PPE initialization and tested failure recovery.
+
+## V1 index validation and hardware gate
+
+Only the native PPE owns DMA. No SDK platform device or firmware is produced.
+The native flow hash table resolves the cookie to a live entry. Under ppe_lock,
+the actual RX commit stamps that entry with a 64-bit serial. An RX extension
+is required for tracking. A missing snapshot never changes native decisions.
+The observer records the index, cookie, serial and reset epoch. The lock order
+is native flow mutex (where applicable), ppe_lock, then observer slot_lock.
+Callbacks cannot sleep, enter the driver, or write the PPE. CLEAR counts a
+native invalidation and cache-clear request, never a hardware acknowledgement.
+LOST covers disassociation without such a request. Reset and link events
+invalidate observations. This map cannot authorize writes into a vendor table.
+
+SDK V1 wired candidate selection takes index and reason from SKB_EXT_R3G_RX.
+Other SDK flags, alternate paths and callbacks still assume vendor headroom.
+The probe veto is mandatory. The quarantine patch blocks forwarding re-enable
+and retains coherent memory after a reported busy/cache failure. It cannot
+prove the timing of a successful CAH_X_MODE pulse or make SDK activation safe.
+
+### Reproduction and stop criteria
+
+1. In a fresh pinned OpenWrt tree with feeds resolved, run early.py with an
+   empty cache directory and the resolved .config as arguments. Apply
+   compile-order.patch and the four 999 patches as in OP251207-MTK.yaml.
+   Inspect preflight.log, target-linux-compile.log, kbuild.log and both
+   symbol logs. Require a single clean toolchain and kernel build.
+2. On a separately authorized recovery-capable R3G, use serial console and
+   RAM boot with the matching kernel and passive modules only. Establish
+   software forwarding and firewall deny baselines before native offload.
+   Compare WAN port 1 against LAN 2 and 3 in each direction with TCP and UDP.
+3. Correlate conntrack destruction and nft flowtable removal with the native
+   clear path and capture packets on both sides. Reuse tuples and indices
+   under load. Check observer unload counters. Exercise link flap, bridge
+   membership changes and FE reset. Reject stale epochs and wrong serials.
+   PPPoE, VLAN and Wi-Fi remain outside SDK scope.
+4. Stop before SDK ownership until the V1 cache-drain completion condition
+   and DMA quiescence have documentation or independent bench measurements.
+   A future exclusive backend must receive native-equivalent flowtable
+   replace/destroy/stats operations and own its own mapping. Never replay
+   a native slot into that backend. Test busy timeout with learning stopped,
+   GMAC back on PDMA, no DMA reuse and no packets forwarded after revocation.

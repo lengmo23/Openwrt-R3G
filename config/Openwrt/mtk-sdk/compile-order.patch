@@ -1,0 +1,14 @@
+--- a/include/kernel-defaults.mk
++++ b/include/kernel-defaults.mk
+@@ -134,6 +134,11 @@
+ endef
+ 
+ define Kernel/CompileModules/Default
++	+$(KERNEL_MAKE) modules_prepare
++	bash "$(TOPDIR)/.mtk-inputs/src/stage.sh" "$(LINUX_DIR)"
++	+$(KERNEL_MAKE) drivers/net/ethernet/mediatek/mtk_eth_soc.o drivers/net/ethernet/mediatek/mtk_ppe.o drivers/net/ethernet/mediatek/mtk_ppe_offload.o
++	+$(KERNEL_MAKE) M="$(LINUX_DIR)/drivers/net/ethernet/mediatek/r3g_check" adapter.o
++	+$(KERNEL_MAKE) M="$(LINUX_DIR)/drivers/net/ethernet/mediatek/mtk_hnat" CONFIG_NET_MEDIATEK_HNAT=m hnat.o hnat_nf_hook.o hnat_debugfs.o hnat_mcast.o hnat_stag.o hnat_api.o r3g_watch.o r3g_lifecycle.o
+ 	rm -f $(LINUX_DIR)/vmlinux $(LINUX_DIR)/System.map
+ 	+$(KERNEL_MAKE) $(if $(KERNELNAME),$(KERNELNAME),all) modules
+ 	# If .config did not change, use the previous timestamp to avoid package rebuilds

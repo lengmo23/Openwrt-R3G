@@ -116,8 +116,15 @@ jobs:
             fi
           done
 
-      - name: Test bridge, RX and reset cases
-        run: python3 config/Openwrt/mtk-sdk/probe.py
+      - name: Preflight pinned SDK and kernel patches
+        run: |
+          cd openwrt
+          src="$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk"
+          bash -n "$src/stage.sh"
+          bash -n "$src/compile.sh"
+          python3 "$src/early.py" .mtk-inputs .config 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/preflight.log"
+          cp -a "$src" .mtk-inputs/src
+          patch --batch --forward --fuzz=0 -p1 < "$src/compile-order.patch"
 
       - name: Build clean R3G toolchain and kernel
         run: |
@@ -125,6 +132,7 @@ jobs:
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-r3g-reset.patch" target/linux/ramips/patches-6.12/
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-z-r3g-rx.patch" target/linux/ramips/patches-6.12/
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zz-r3g-flow.patch" target/linux/ramips/patches-6.12/
+          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzz-r3g-index.patch" target/linux/ramips/patches-6.12/
           install -Dm644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/r3g_audit.h" target/linux/ramips/files/drivers/net/ethernet/mediatek/r3g_audit.h
           for goal in tools/install toolchain/install target/linux/compile; do
             make -j"$(nproc)" "$goal" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/${goal//\//-}.log"

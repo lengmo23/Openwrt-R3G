@@ -1,0 +1,380 @@
+--- a/hnat_nf_hook.c
++++ b/hnat_nf_hook.c
+@@ -2442,6 +2442,35 @@
+ 	return false;
+ }
+ 
++/* The RX extension, never vendor headroom, selects the candidate slot.
++ * This is an additional veto only. It cannot authorize a flow. */
++extern atomic_t r3g_rx_epoch;
++static bool r3g_slot_matches(const struct sk_buff *skb, const struct foe_entry *foe)
++{
++	const struct r3g_rx_snapshot *rx = skb_ext_find(skb, SKB_EXT_R3G_RX);
++	const struct net_device *mac = hnat_priv->eth->netdev[0];
++	u32 index;
++
++	if (!rx || !mac || !rx->epoch || (rx->epoch & 1) ||
++	    rx->epoch != atomic_read(&r3g_rx_epoch) ||
++	    rx->conduit != mac->ifindex || rx->ingress < 1 || rx->ingress > 3 ||
++	    RX_DMA_GET_SPORT(rx->rxd4) != 1 ||
++	    FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rx->rxd4) != HIT_UNBIND_RATE_REACH ||
++	    skb->protocol != htons(ETH_P_IP) || skb->encapsulation ||
++	    skb_vlan_tag_present(skb) || skb_is_gso(skb) || skb->mark ||
++	    !hnat_priv->foe_table_cpu[0])
++		return false;
++	index = rx->rxd4 & MTK_RXD4_FOE_ENTRY;
++	if (index == MTK_RXD4_FOE_ENTRY || index >= hnat_priv->foe_etry_num)
++		return false;
++	switch (index & 127) {
++	case 12: case 25: case 38: case 51:
++	case 76: case 89: case 102: case 115:
++		return false;
++	}
++	return foe == &hnat_priv->foe_table_cpu[0][index];
++}
++
+ static int skb_to_hnat_info(struct sk_buff *skb,
+ 			    const struct net_device *dev,
+ 			    struct foe_entry *foe,
+@@ -2449,6 +2478,7 @@
+ {
+ 	struct net_device *master_dev = (struct net_device *)dev;
+ 	struct foe_entry entry = { 0 };
++	u32 slot;
+ 	struct hnat_flow_entry *flow_entry;
+ 	struct mtk_mac *mac;
+ 	struct iphdr *iph;
+@@ -2466,6 +2496,12 @@
+ 	u16 h_offset = 0;
+ 	u16 h_proto = 0;
+ 	struct ethhdr *eth;
++
++	if (!r3g_slot_matches(skb, foe) || hw_path->num_vlans ||
++	    hw_path->pppoe_sid || (hw_path->flags & BIT(DEV_PATH_PPPOE)))
++		return -EOPNOTSUPP;
++
++	slot = foe - hnat_priv->foe_table_cpu[0];
+ 
+ 	/*do not bind multicast if PPE mcast not enable*/
+ 	if (!mcast_hook_toggle && is_multicast_ether_addr(hw_path->eth_dest))
+@@ -3008,7 +3044,7 @@
+ 				      ((mape_toggle && mape == 1) && !FROM_EXT(skb))) &&
+ 				      (!whnat)) {
+ 					entry.ipv4_hnapt.sp_tag = htons(HQOS_MAGIC_TAG);
+-					entry.ipv4_hnapt.vlan1 = skb_hnat_entry(skb);
++					entry.ipv4_hnapt.vlan1 = slot;
+ 					entry.bfib1.vlan_layer = 1;
+ 				}
+ 			}
+@@ -3061,7 +3097,7 @@
+ 				    FROM_GE_WAN(skb) || FROM_GE_VIRTUAL(skb)) &&
+ 				    (!whnat)) {
+ 					entry.ipv6_5t_route.sp_tag = htons(HQOS_MAGIC_TAG);
+-					entry.ipv6_5t_route.vlan1 = skb_hnat_entry(skb);
++					entry.ipv6_5t_route.vlan1 = slot;
+ 					entry.bfib1.vlan_layer = 1;
+ 				}
+ 			}
+@@ -3140,8 +3176,8 @@
+ 		spin_lock_bh(&hnat_priv->flow_entry_lock);
+ 
+ 		flow_entry = hnat_flow_entry_search(&entry,
+-						    skb_hnat_ppe(skb),
+-						    skb_hnat_entry(skb));
++						    0,
++						    slot);
+ 		if (!flow_entry) {
+ 			flow_entry = kzalloc(sizeof(*flow_entry), GFP_ATOMIC);
+ 			if (!flow_entry) {
+@@ -3149,10 +3185,10 @@
+ 				return -1;
+ 			}
+ 			INIT_HLIST_NODE(&flow_entry->list);
+-			flow_entry->ppe_index = skb_hnat_ppe(skb);
+-			flow_entry->hash = skb_hnat_entry(skb);
++			flow_entry->ppe_index = 0;
++			flow_entry->hash = slot;
+ 			hlist_add_head(&flow_entry->list,
+-				&hnat_priv->foe_flow[skb_hnat_ppe(skb)][skb_hnat_entry(skb) / 4]);
++				&hnat_priv->foe_flow[0][slot / 4]);
+ 		}
+ 		memcpy(&flow_entry->data, &entry, sizeof(entry));
+ 		flow_entry->last_update = jiffies;
+@@ -3171,8 +3207,8 @@
+ 
+ 	eth = eth_hdr(skb);
+ 	if (mcast_hook_toggle && is_multicast_ether_addr(eth->h_dest)) {
+-		if (hnat_mcast_foe_bind_handle(eth->h_dest, skb_hnat_ppe(skb),
+-			skb_hnat_entry(skb), &entry, skb->dev->ifindex))
++		if (hnat_mcast_foe_bind_handle(eth->h_dest, 0,
++			slot, &entry, skb->dev->ifindex))
+ 			return NF_ACCEPT;
+ 	}
+ 
+@@ -3181,7 +3217,13 @@
+ 	/* Final check if the entry is not in UNBIND state,
+ 	 * we should not modify it right now.
+ 	 */
+-	if (unlikely(foe->udib1.state != UNBIND)) {
++	if (unlikely(!r3g_slot_matches(skb, foe) || !IS_IPV4_HNAPT(&entry) ||
++		     !IS_IPV4_HNAPT(foe) || foe->udib1.state != UNBIND ||
++		     foe->bfib1.udp != entry.bfib1.udp ||
++		     foe->ipv4_hnapt.sip != entry.ipv4_hnapt.sip ||
++		     foe->ipv4_hnapt.dip != entry.ipv4_hnapt.dip ||
++		     foe->ipv4_hnapt.sport != entry.ipv4_hnapt.sport ||
++		     foe->ipv4_hnapt.dport != entry.ipv4_hnapt.dport)) {
+ 		spin_unlock_bh(&hnat_priv->entry_lock);
+ 		return -1;
+ 	}
+@@ -3189,20 +3231,20 @@
+ 	spin_unlock_bh(&hnat_priv->entry_lock);
+ 
+ 	if (debug_level >= 7)
+-		entry_detail(skb_hnat_ppe(skb), skb_hnat_entry(skb));
++		entry_detail(0, slot);
+ 
+ 	if (hnat_bind_callback && IS_HNAT_API_SUPPORTED(&entry))
+ 		hnat_trigger_callback(hnat_bind_callback, skb);
+ 
+ 	/* reset statistic for this entry */
+ 	if (hnat_priv->data->per_flow_accounting &&
+-	    skb_hnat_entry(skb) < hnat_priv->foe_etry_num &&
+-	    skb_hnat_ppe(skb) < CFG_PPE_NUM) {
+-		memset(&hnat_priv->acct[skb_hnat_ppe(skb)][skb_hnat_entry(skb)],
++	    slot < hnat_priv->foe_etry_num &&
++	    0 < CFG_PPE_NUM) {
++		memset(&hnat_priv->acct[0][slot],
+ 		       0, sizeof(struct hnat_accounting));
+ 		ct = nf_ct_get(skb, &ctinfo);
+ 		if (ct)
+-			hnat_priv->acct[skb_hnat_ppe(skb)][skb_hnat_entry(skb)].zone = ct->zone;
++			hnat_priv->acct[0][slot].zone = ct->zone;
+ 	}
+ 
+ 	return 0;
+@@ -4015,7 +4057,7 @@
+ 	return 0;
+ }
+ 
+-static int mtk_464xlat_post_process(struct sk_buff *skb, const struct net_device *out)
++static int __maybe_unused mtk_464xlat_post_process(struct sk_buff *skb, const struct net_device *out)
+ {
+ 	struct foe_entry *foe, entry = {};
+ 	u32 hash;
+@@ -4073,7 +4115,16 @@
+ 	const struct net_device *arp_dev = out;
+ 	bool is_virt_dev = false;
+ 
+-	if (xlat_toggle && !mtk_464xlat_post_process(skb, out))
++	const struct r3g_rx_snapshot *rx = skb_ext_find(skb, SKB_EXT_R3G_RX);
++	u32 slot;
++
++	/* Never dispatch XLAT or use a differing vendor index in this build. */
++	if (!rx || xlat_toggle || !hnat_priv->foe_table_cpu[0] ||
++	    !IS_SPACE_AVAILABLE_HEAD(skb))
++		return 0;
++	slot = rx->rxd4 & MTK_RXD4_FOE_ENTRY;
++	if (slot >= hnat_priv->foe_etry_num ||
++	    !r3g_slot_matches(skb, &hnat_priv->foe_table_cpu[0][slot]))
+ 		return 0;
+ 
+ 	if (skb_hnat_alg(skb) || unlikely(!is_magic_tag_valid(skb) ||
+@@ -4083,8 +4134,6 @@
+ 	if (unlikely(!skb_mac_header_was_set(skb)))
+ 		return 0;
+ 
+-	if (unlikely(!skb_hnat_is_hashed(skb)))
+-		return 0;
+ 
+ 	if (unlikely(skb->mark & HNAT_EXCEPTION_BIT))
+ 		return 0;
+@@ -4111,15 +4160,11 @@
+ 
+ 	if (debug_level >= 7)
+ 		trace_printk("[%s] case hit, %x-->%s, reason=%x\n", __func__,
+-			     skb_hnat_iface(skb), out->name, skb_hnat_reason(skb));
+-
+-	if (skb_hnat_entry(skb) >= hnat_priv->foe_etry_num ||
+-	    skb_hnat_ppe(skb) >= CFG_PPE_NUM)
+-		return -1;
+-
+-	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
+-
+-	switch (skb_hnat_reason(skb)) {
++			     skb_hnat_iface(skb), out->name, (unsigned int)FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rx->rxd4));
++
++	entry = &hnat_priv->foe_table_cpu[0][slot];
++
++	switch (FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rx->rxd4)) {
+ 	case TCP_FIN_SYN_RST:
+ 		/* only FIN/RST alerts matter */
+ 		if (entry_hnat_state(entry) != FIN)
+--- a/hnat.c
++++ b/hnat.c
+@@ -208,12 +208,17 @@
+ 	return 0;
+ }
+ 
++static bool r3g_quarantined;
++
+ void set_gmac_ppe_fwd(int port, int enable)
+ {
+ 	struct mtk_eth *eth = hnat_priv->eth;
+ 	void __iomem *reg;
+ 	int gmac_id;
+ 	u32 val;
++
++	if (enable && READ_ONCE(r3g_quarantined))
++		return;
+ 
+ 	switch (port) {
+ 	case NR_GMAC1_PORT:
+@@ -871,18 +876,18 @@
+ 	return line;
+ }
+ 
+-static void __hnat_write_cache_line(u32 ppe_id, u32 line, u32 tag, u32 state, u32 *data)
++static int __hnat_write_cache_line(u32 ppe_id, u32 line, u32 tag, u32 state, u32 *data)
+ {
+ 	int i;
+ 
+ 	if (ppe_id >= CFG_PPE_NUM || line >= MAX_PPE_CACHE_NUM) {
+ 		pr_warn("%s: invalid ppe_id or line %d_%d\n", __func__, ppe_id, line);
+-		return;
++		return -EINVAL;
+ 	}
+ 
+ 	if (state > 3) {
+ 		pr_warn("%s: invalid cache line state %d\n", __func__, state);
+-		return;
++		return -EINVAL;
+ 	}
+ 
+ 	if (data == NULL)
+@@ -902,9 +907,11 @@
+ 		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_CMD, 3);
+ 		/* trigger software access cache request */
+ 		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_REQ, 1);
+-		if (!is_cah_ctrl_request_done(ppe_id))
++		if (!is_cah_ctrl_request_done(ppe_id)) {
+ 			pr_warn("%s write data timeout in line %d_%d\n",
+ 				__func__, ppe_id, line);
++			return -ETIMEDOUT;
++		}
+ 	}
+ 
+ skip_data_write:
+@@ -917,9 +924,12 @@
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_CMD, 3);
+ 	/* trigger software access cache request */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_REQ, 1);
+-	if (!is_cah_ctrl_request_done(ppe_id))
++	if (!is_cah_ctrl_request_done(ppe_id)) {
+ 		pr_warn("%s write tag timeout in line %d_%d\n",
+ 			__func__, ppe_id, line);
++		return -ETIMEDOUT;
++	}
++	return 0;
+ }
+ 
+ int hnat_write_cache_line(u32 ppe_id, int line, u32 tag, u32 state, u32 *data)
+@@ -1133,7 +1143,7 @@
+ #endif
+ }
+ 
+-void __hnat_cache_clr(u32 ppe_id)
++int __hnat_cache_clr(u32 ppe_id)
+ {
+ 	static const u32 mask = BIT_ALERT_TCP_FIN_RST_SYN |
+ 				BIT_MD_TOAP_BYP_CRSN0 |
+@@ -1150,7 +1160,7 @@
+ 	u32 i, idle, retry;
+ 
+ 	if (ppe_id >= CFG_PPE_NUM)
+-		return;
++		return -EINVAL;
+ 
+ 	/* disable table learning */
+ 	flow_cfg = readl(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
+@@ -1172,7 +1182,7 @@
+ 
+ 	if (retry >= 10) {
+ 		pr_info("%s: ppe cache idle check timeout!\n", __func__);
+-		goto out;
++		goto quarantine;
+ 	}
+ 
+ 	/* disable scan mode */
+@@ -1187,18 +1197,23 @@
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_X_MODE, 0);
+ 
+ 	/* lock the preserved cache line */
+-	if (hnat_priv->data->version >= MTK_HNAT_V2)
+-		__hnat_write_cache_line(ppe_id, 0, 0x7FFF, 3, NULL);
+-	else
+-		__hnat_write_cache_line(ppe_id, 0, 0x3FFF, 3, NULL);
++	if (__hnat_write_cache_line(ppe_id, 0,
++			hnat_priv->data->version >= MTK_HNAT_V2 ? 0x7FFF : 0x3FFF,
++			3, NULL))
++		goto quarantine;
+ 
+ 	/* restore cache enable */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, cah_en);
+ 	/* restore scan mode */
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, SCAN_MODE, scan_mode);
+-out:
+ 	/* restore table learning */
+ 	writel(flow_cfg, hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
++	return 0;
++quarantine:
++	WRITE_ONCE(r3g_quarantined, true);
++	set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
++	set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
++	return -ETIMEDOUT;
+ }
+ 
+ void hnat_cache_clr(u32 ppe_id)
+@@ -1218,8 +1233,8 @@
+ 
+ 	spin_lock_bh(&hnat_priv->cah_lock);
+ 
+-	if (enable)
+-		__hnat_cache_clr(ppe_id);
++	if (enable && __hnat_cache_clr(ppe_id))
++		enable = 0;
+ 
+ 	cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_EN, enable);
+ 
+@@ -1529,7 +1544,8 @@
+ 	/* Never recycle coherent storage while PPE may still own it.
+ 	 * Quarantine until a board reset. This intentionally leaks on timeout.
+ 	 */
+-	if (ppe_busy_wait(ppe_id)) {
++	if (READ_ONCE(r3g_quarantined) || ppe_busy_wait(ppe_id)) {
++		WRITE_ONCE(r3g_quarantined, true);
+ 		dev_crit(hnat_priv->dev, "PPE busy: retaining DMA tables, reboot required\n");
+ 		return;
+ 	}
+@@ -1695,8 +1711,10 @@
+ 	u32 foe_table_sz, foe_mib_tb_sz, ppe_id = 0;
+ 	int i;
+ 
+-	if (ppe_busy_wait(0))
++	if (READ_ONCE(r3g_quarantined) || ppe_busy_wait(0)) {
++		WRITE_ONCE(r3g_quarantined, true);
+ 		return -ETIMEDOUT;
++	}
+ 
+ 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
+ 	hnat_neigh_update_cleanup();
+--- a/hnat.h
++++ b/hnat.h
+@@ -1555,7 +1555,7 @@
+ void hnat_cache_ebl(int enable);
+ void __hnat_cache_ebl(u32 ppe_id, int enable);
+ void hnat_cache_clr(u32 ppe_id);
+-void __hnat_cache_clr(u32 ppe_id);
++int __hnat_cache_clr(u32 ppe_id);
+ void hnat_qos_shaper_ebl(u32 id, u32 enable);
+ void hnat_neigh_update_init(void);
+ void hnat_neigh_update_cleanup(void);
