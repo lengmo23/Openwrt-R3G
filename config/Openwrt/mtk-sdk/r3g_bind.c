@@ -76,6 +76,16 @@ static int r3g_user_port(const struct net_device *dev)
 	return IS_ERR(dp) ? -1 : dp->index;
 }
 
+/* Hooked by br_netfilter, which the default kernel does not build. */
+static bool r3g_from_br_nf(const struct sk_buff *skb)
+{
+#if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+	return nf_bridge_info_exists(skb);
+#else
+	return false;
+#endif
+}
+
 /* The L3 ingress device must be the physical port, or its plain bridge. */
 static bool r3g_ingress_ok(struct net_device *in, int port)
 {
@@ -298,7 +308,7 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 	if (!mac || rx->conduit != mac->ifindex || !v1_usable(slot, ppe.count) ||
 	    FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rx->rxd4) != HIT_UNBIND_RATE_REACH ||
 	    skb->protocol != htons(ETH_P_IP) || skb->mark || skb->encapsulation ||
-	    skb_vlan_tag_present(skb) || skb_sec_path(skb) || nf_bridge_info_exists(skb) ||
+	    skb_vlan_tag_present(skb) || skb_sec_path(skb) || r3g_from_br_nf(skb) ||
 	    !(IPCB(skb)->flags & IPSKB_FORWARDED) || (IPCB(skb)->flags & IPSKB_DOREDIRECT) ||
 	    /* GRO aggregates plain segments: the first header is still exact. */
 	    (skb_is_gso(skb) && (skb_shinfo(skb)->gso_type &

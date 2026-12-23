@@ -1,5 +1,5 @@
 # OpenWrt R3G 25.12.7 migration build; based on P3TERX Actions-OpenWrt (MIT).
-name: R3G MTK SDK kernel compile
+name: R3G MTK SDK HNAT bench image
 
 on:
   workflow_dispatch:
@@ -16,7 +16,6 @@ concurrency:
 env:
   OPENWRT_TAG: v25.12.7
   OPENWRT_REF: 9b2171e9c4934faed2e074f9075c26686b55b505
-  SMALL_PACKAGE_REF: 2d75cb64aafb9ccd9ceba424d9aea3021255af83
   TZ: Asia/Shanghai
 
 jobs:
@@ -57,64 +56,23 @@ jobs:
           git -C openwrt log -1 --format=fuller | tee "$GITHUB_WORKSPACE/build-logs/source.log"
           ln -s /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
-      - name: Pin third-party feed and update
+      # Bench image only: no proxies, Full Cone or Wi-Fi. The full package set
+      # stays on migration/openwrt-25.12.7 until the takeover passed on hardware.
+      - name: Install pinned official feeds and resolve bench configuration
         run: |
           cd openwrt
-          printf '\nsrc-git smpackage https://github.com/kenzok8/small-package.git^%s\n' "$SMALL_PACKAGE_REF" >> feeds.conf.default
-          cp feeds.conf.default "$GITHUB_WORKSPACE/build-logs/feeds.conf.default"
-          ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
-          test "$(git -C feeds/smpackage rev-parse HEAD)" = "$SMALL_PACKAGE_REF"
-
-      - name: Apply optional Full Cone NAT port
-        run: |
-          cd openwrt
-          bash "$GITHUB_WORKSPACE/config/Openwrt/fullcone/apply.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/fullcone-port.log"
-
-      - name: Prepare Go variants and install feeds
-        run: |
-          cd openwrt
-          # Official 25.12.7 has Go 1.26 and Go 1.27.5 variants.
-          # Keep its pinned Xray, AdGuardHome, and sing-box recipes.
-          grep -E '^GO_VERSION_(MAJOR_MINOR|PATCH)' feeds/packages/lang/golang/golang1.27/Makefile
-          grep -E '^PKG_(VERSION|BUILD_DEPENDS)' feeds/packages/net/{xray-core,adguardhome,sing-box}/Makefile
-          # Pin the Go toolchain for third-party releases whose go.mod requires 1.27.
-          for pkg in hysteria v2dat; do
-            recipe="feeds/smpackage/$pkg/Makefile"
-            test -f "$recipe"
-            sed -i 's/^PKG_BUILD_DEPENDS:=golang\/host$/PKG_BUILD_DEPENDS:=golang1.27\/host/' "$recipe"
-            grep -Fx 'PKG_BUILD_DEPENDS:=golang1.27/host' "$recipe"
-          done
-          # Boost 1.90 has no separate boost-system runtime package (header-only).
-          # The pinned trojan-plus recipe compiles but its obsolete APK dependency blocks rootfs assembly.
-          recipe=feeds/smpackage/trojan-plus/Makefile
-          grep -F '+boost +boost-system +boost-program_options' "$recipe"
-          sed -i 's/+boost +boost-system +boost-program_options/+boost +boost-program_options/' "$recipe"
-          grep -F '+boost +boost-program_options' "$recipe"
-          if grep -Fq '+boost-system' "$recipe"; then exit 1; fi
-          rm -rf feeds/smpackage.tmp
-          ./scripts/feeds update -i smpackage
-          # Install the official feed packages first; do not force overrides.
-          ./scripts/feeds install -a -p packages 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install-packages.log"
-          ./scripts/feeds install -a -p luci 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install-luci.log"
-          ./scripts/feeds install -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
-
-      - name: Resolve migrated package configuration
-        run: |
-          cd openwrt
-          cp "$GITHUB_WORKSPACE/config/Openwrt/OP251207.config" .config
+          ./scripts/feeds update packages 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
+          test "$(git -C feeds/packages rev-parse HEAD)" = 68f46d5b72031fee03fb43cce1ec09899c4e7dc2
+          ./scripts/feeds install iperf3 conntrack-tools 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
+          cp -a "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/package/r3g-hnat" package/kernel/
+          cp "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" .config
           install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/OP251207-defaults.sh" files/etc/uci-defaults/99-r3g-defaults
           make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/defconfig.log"
           cp .config "$GITHUB_WORKSPACE/build-logs/resolved.config"
-          ./scripts/diffconfig.sh > "$GITHUB_WORKSPACE/build-logs/diffconfig"
-          comm -23 <(grep -E '^CONFIG_PACKAGE_.*=y$' "$GITHUB_WORKSPACE/config/Openwrt/OP251207.config" | sort) \
-                   <(grep -E '^CONFIG_PACKAGE_.*=y$' .config | sort) | tee "$GITHUB_WORKSPACE/build-logs/unresolved-options.txt"
-          grep -Fx 'CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y' .config
-          for pkg in apk-mbedtls luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone; do
-            if ! grep -Fx "CONFIG_PACKAGE_$pkg=y" .config; then
-              echo "::error::Required migration package not selected: $pkg"
-              exit 1
-            fi
+          grep '=y$' "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" | while read -r opt; do
+            grep -Fx "$opt" .config || { echo "::error::Not selected: $opt"; exit 1; }
           done
+          if grep -Fxq CONFIG_TARGET_ROOTFS_SQUASHFS=y .config; then exit 1; fi
 
       - name: Preflight pinned SDK and kernel patches
         run: |
@@ -144,6 +102,90 @@ jobs:
         run: |
           cd openwrt
           bash "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/compile.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/kbuild.log"
+
+      - name: Inject temporary RAM-only credential
+        env:
+          RESCUE_PASSWORD: ${{ secrets.R3G_PASSWORD }}
+        run: |
+          cd openwrt
+          umask 077
+          python3 - <<'PY'
+          import os, pathlib, subprocess, re
+          secret = os.environ.pop("RESCUE_PASSWORD")
+          if not secret or "\n" in secret or "\r" in secret:
+              raise SystemExit("Set R3G_PASSWORD in Actions secrets and rerun")
+          def encode(*args):
+              return subprocess.check_output(["openssl","passwd","-6","-stdin",*args],
+                                             input=secret+"\n",text=True).strip()
+          digest = encode()
+          assert re.fullmatch(r"\$6\$[./a-zA-Z0-9]{1,16}\$[./a-zA-Z0-9]{86}", digest)
+          assert encode("-salt",digest.split("$")[2]) == digest
+          print("::add-mask::"+digest)
+          p = pathlib.Path("package/base-files/files/etc/shadow")
+          updated, count = re.subn("^root::", "root:" + digest + ":", p.read_text(), flags=re.M)
+          assert count == 1
+          p.write_text(updated)
+          (pathlib.Path(os.environ["RUNNER_TEMP"])/"root.hash").write_text(digest+"\n")
+          PY
+
+      - name: Assemble RAM bench image
+        run: |
+          cd openwrt
+          make -j"$(nproc)" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/image.log"
+
+      - name: Verify RAM bench image
+        run: |
+          cd openwrt
+          root=(build_dir/target-mipsel_*/root-ramips)
+          tree="${root[0]}"
+          mod=("$tree"/lib/modules/*/mtkhnat.ko)
+          test -s "${mod[0]}"
+          # Step 1 of the bench plan needs a boot without the module.
+          if grep -rq mtkhnat "$tree/etc/modules.d" "$tree/etc/modules-boot.d" 2>/dev/null; then exit 1; fi
+          test "$(stat -c %a "$tree/etc/shadow")" = 600
+          awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"
+          awk '{gsub(/[\047\042]/, "")} /^config /{zone=($2=="zone"); wan=0}
+               zone && $2=="name" && $3=="wan"{wan=1}
+               wan && $2=="input" && $3=="REJECT"{safe=1}
+               END{exit !safe}' "$tree/etc/config/firewall"
+          dtb=(build_dir/target-mipsel_*/linux-ramips_mt7621/image-mt7621_xiaomi_mi-router-3g.dtb)
+          test "$(fdtget "${dtb[0]}" /hnat@1e100000 compatible)" = mediatek,mtk-hnat_v1
+          out="$GITHUB_WORKSPACE/bench"
+          mkdir "$out"
+          cp .config "$out/resolved.config"
+          cd bin/targets/ramips/mt7621
+          img=(*-xiaomi_mi-router-3g-initramfs-kernel.bin)
+          mf=(*-xiaomi_mi-router-3g.manifest)
+          test "${#img[@]}" = 1
+          test "${#mf[@]}" = 1
+          for p in kmod-r3g-hnat iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq; do
+            grep -E "^${p}[[:space:]]" "$mf"
+          done
+          python3 - "$img" <<'PY'
+          import pathlib, struct, sys, zlib
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          magic, crc, _, size, load, entry, payload, os, arch, kind, comp = struct.unpack(">7I4B",data[:32])
+          assert magic == 0x27051956 and (os,arch,kind,comp) == (5,5,2,0)
+          assert size == len(data)-64 and size > 0
+          assert zlib.crc32(data[:4]+bytes(4)+data[8:64]) == crc
+          assert zlib.crc32(data[64:]) == payload
+          print(f"RAM only: {len(data)} bytes, load {load:#x}, entry {entry:#x}")
+          PY
+          cp "$img" "$mf" "$out/"
+          cp "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/README.md" "$out/"
+          cd "$out"
+          sha256sum *.bin *.manifest resolved.config > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          stat -c '%n %s bytes' *.bin >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload RAM bench image
+        uses: actions/upload-artifact@v6
+        with:
+          name: R3G-MTK-HNAT-RAM-ONLY-${{ github.run_id }}
+          path: bench/
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Upload compile diagnostics
         if: always()

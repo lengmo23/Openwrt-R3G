@@ -1,7 +1,8 @@
 # R3G MTK SDK experiment — compatibility preflight
 
 The sections are in chronological order. The current design is the last one,
-"Vendor-owned plain IPv4 path". Earlier statements that the native driver
+"Vendor-owned plain IPv4 path". The workflow now builds only its bench
+configuration, without the small-package feed and Full Cone. Earlier statements that the native driver
 always owns the PPE describe earlier revisions.
 
 This branch is isolated from the verified OpenWrt 25.12.7 + Full Cone NAT build
@@ -297,11 +298,21 @@ table, no CAH_DBG reads or line locking, no FE_GLO_CFG writes.
 - Conntrack accounting misses hardware packets. IPv6, PPPoE, VLAN and Wi-Fi
   are not accelerated.
 
+### Bench image
+
+The workflow assembles `R3G-MTK-HNAT-RAM-ONLY` in the same clean build, after
+the preflight, the targeted compile, the kernel and the module checks passed.
+It is an initramfs for RAM boot: LAN 192.168.5.1/24, SSH, stock firewall with WAN
+rejecting input, iperf3, tcpdump, conntrack and ethtool. No LuCI, Wi-Fi,
+Full Cone or proxies. The root password comes from the `R3G_PASSWORD` secret.
+Do not pass it to sysupgrade or write it to the kernel partition.
+`mtkhnat` is included but not loaded at boot.
+
 ### Bench plan (RAM boot, serial console, recovery at hand)
 
-1. Boot without the module. dmesg shows "PPE left to the vendor HNAT driver".
+1. Boot. `lsmod` must not list mtkhnat. dmesg shows "PPE left to the vendor HNAT driver".
    Routing works, `flow_offloading` and `flow_offloading_hw` are 0.
-2. Load mtkhnat. `/sys/kernel/debug/r3g_hnat/status` shows owner vendor, hold 0,
+2. `modprobe mtkhnat`. `/sys/kernel/debug/r3g_hnat/status` shows owner vendor, hold 0,
    quarantined 0, gdm1 low half 4444. Record all register values.
 3. One TCP and one UDP flow per direction, LAN 2 and LAN 3. `bindings` lists
    them. During iperf3, softirq load drops and `rate_reached` stops growing.
