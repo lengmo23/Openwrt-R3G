@@ -225,8 +225,8 @@ prove the timing of a successful CAH_X_MODE pulse or make SDK activation safe.
    under load. Check observer unload counters. Exercise link flap, bridge
    membership changes and FE reset. Reject stale epochs and wrong serials.
    PPPoE, VLAN and Wi-Fi remain outside SDK scope.
-4. Superseded for bench use by the section below. For any image that is
-   written to flash it still holds: no SDK ownership until the V1 cache-drain
+4. Superseded for bench use by the section below. For any image meant for
+   daily use it still holds: no SDK ownership until the V1 cache-drain
    completion condition and DMA quiescence have been measured. An
    exclusive backend must receive native-equivalent flowtable
    replace/destroy/stats operations and own its own mapping. Never replay
@@ -236,8 +236,7 @@ prove the timing of a successful CAH_X_MODE pulse or make SDK activation safe.
 ## Vendor-owned plain IPv4 path
 
 Status: source, host tests and local type checks only until the CI run for
-this revision has passed. Nothing here has run on a router. The kernel from
-this branch must not be written to flash.
+this revision has passed. Nothing here has run on a router. Bench use only.
 
 ### Ownership
 
@@ -298,17 +297,29 @@ table, no CAH_DBG reads or line locking, no FE_GLO_CFG writes.
 - Conntrack accounting misses hardware packets. IPv6, PPPoE, VLAN and Wi-Fi
   are not accelerated.
 
-### Bench image
+### Bench images
 
-The workflow assembles `R3G-MTK-HNAT-RAM-ONLY` in the same clean build, after
-the preflight, the targeted compile, the kernel and the module checks passed.
-It is an initramfs for RAM boot: LAN 192.168.5.1/24, SSH, stock firewall with WAN
-rejecting input, iperf3, tcpdump, conntrack and ethtool. No LuCI, Wi-Fi,
-Full Cone or proxies. The root password comes from the `R3G_PASSWORD` secret.
-Do not pass it to sysupgrade or write it to the kernel partition.
-`mtkhnat` is included but not loaded at boot.
+The workflow assembles `R3G-MTK-HNAT-BENCH` in the same clean build, after
+the preflight, the targeted compile, the kernel and the module checks passed:
 
-### Bench plan (RAM boot, serial console, recovery at hand)
+| File | Use |
+| --- | --- |
+| `initramfs-kernel.bin` | RAM boot only. Larger than the 4 MiB kernel partition, never write it to flash. |
+| `squashfs-sysupgrade.bin` | `sysupgrade -n` from an OpenWrt with the same board name and layout. |
+| `squashfs-kernel1.bin`, `squashfs-rootfs0.bin` | Both together from a recovery bootloader. |
+
+The flash images exist for a bench router with a working recovery bootloader.
+Recovery covers a bad flash, not the unproven V1 cache erase: until bench test 5
+passed, do not use them as a gateway on a public network. Back up the factory
+partition (radio calibration, MAC addresses) and the full flash first.
+
+LAN is 192.168.5.1/24 with SSH, stock firewall with WAN rejecting input, iperf3,
+tcpdump, conntrack and ethtool. No LuCI, Wi-Fi, Full Cone or proxies. The
+initial root password comes from the `R3G_PASSWORD` secret. Change it after the
+first login. `mtkhnat` is included but never loaded at boot, so a reboot always
+returns to software forwarding.
+
+### Bench plan (serial console and recovery at hand)
 
 1. Boot. `lsmod` must not list mtkhnat. dmesg shows "PPE left to the vendor HNAT driver".
    Routing works, `flow_offloading` and `flow_offloading_hw` are 0.

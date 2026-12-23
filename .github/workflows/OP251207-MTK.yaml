@@ -72,7 +72,6 @@ jobs:
           grep '=y$' "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" | while read -r opt; do
             grep -Fx "$opt" .config || { echo "::error::Not selected: $opt"; exit 1; }
           done
-          if grep -Fxq CONFIG_TARGET_ROOTFS_SQUASHFS=y .config; then exit 1; fi
 
       - name: Preflight pinned SDK and kernel patches
         run: |
@@ -103,7 +102,7 @@ jobs:
           cd openwrt
           bash "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/compile.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/kbuild.log"
 
-      - name: Inject temporary RAM-only credential
+      - name: Inject initial root credential
         env:
           RESCUE_PASSWORD: ${{ secrets.R3G_PASSWORD }}
         run: |
@@ -128,12 +127,12 @@ jobs:
           (pathlib.Path(os.environ["RUNNER_TEMP"])/"root.hash").write_text(digest+"\n")
           PY
 
-      - name: Assemble RAM bench image
+      - name: Assemble bench images
         run: |
           cd openwrt
           make -j"$(nproc)" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/image.log"
 
-      - name: Verify RAM bench image
+      - name: Verify bench images
         run: |
           cd openwrt
           root=(build_dir/target-mipsel_*/root-ramips)
@@ -158,20 +157,30 @@ jobs:
           mf=(*-xiaomi_mi-router-3g.manifest)
           test "${#img[@]}" = 1
           test "${#mf[@]}" = 1
+          base="${img[0]%-initramfs-kernel.bin}-squashfs"
+          for p in kernel1 rootfs0 sysupgrade; do test -s "$base-$p.bin"; done
+          # The kernel1 partition is 4 MiB. sysupgrade must carry that same kernel.
+          test "$(stat -c %s "$base-kernel1.bin")" -le 4194304
+          test "$(head -c 4 "$base-rootfs0.bin")" = 'UBI#'
+          tar xOf "$base-sysupgrade.bin" sysupgrade-xiaomi_mi-router-3g/kernel | cmp - "$base-kernel1.bin"
+          test "$(tar xOf "$base-sysupgrade.bin" sysupgrade-xiaomi_mi-router-3g/root | head -c 4)" = hsqs
+          "$GITHUB_WORKSPACE/openwrt/staging_dir/host/bin/fwtool" -i "$RUNNER_TEMP/meta.json" "$base-sysupgrade.bin"
+          grep -F '"xiaomi,mi-router-3g"' "$RUNNER_TEMP/meta.json"
           for p in kmod-r3g-hnat iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq; do
             grep -E "^${p}[[:space:]]" "$mf"
           done
-          python3 - "$img" <<'PY'
+          python3 - "$img" "$base-kernel1.bin" <<'PY'
           import pathlib, struct, sys, zlib
-          data = pathlib.Path(sys.argv[1]).read_bytes()
-          magic, crc, _, size, load, entry, payload, os, arch, kind, comp = struct.unpack(">7I4B",data[:32])
-          assert magic == 0x27051956 and (os,arch,kind,comp) == (5,5,2,0)
-          assert size == len(data)-64 and size > 0
-          assert zlib.crc32(data[:4]+bytes(4)+data[8:64]) == crc
-          assert zlib.crc32(data[64:]) == payload
-          print(f"RAM only: {len(data)} bytes, load {load:#x}, entry {entry:#x}")
+          for name in sys.argv[1:]:
+              data = pathlib.Path(name).read_bytes()
+              magic, crc, _, size, load, entry, payload, os, arch, kind, comp = struct.unpack(">7I4B",data[:32])
+              assert magic == 0x27051956 and (os,arch,kind,comp) == (5,5,2,0)
+              assert 0 < size <= len(data)-64
+              assert zlib.crc32(data[:4]+bytes(4)+data[8:64]) == crc
+              assert zlib.crc32(data[64:64+size]) == payload
+              print(f"{name}: {len(data)} bytes, load {load:#x}, entry {entry:#x}")
           PY
-          cp "$img" "$mf" "$out/"
+          cp "$img" "$base"-{kernel1,rootfs0,sysupgrade}.bin "$mf" "$out/"
           cp "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/README.md" "$out/"
           cd "$out"
           sha256sum *.bin *.manifest resolved.config > SHA256SUMS
@@ -179,10 +188,10 @@ jobs:
           stat -c '%n %s bytes' *.bin >> "$GITHUB_STEP_SUMMARY"
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload RAM bench image
+      - name: Upload bench images
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-MTK-HNAT-RAM-ONLY-${{ github.run_id }}
+          name: R3G-MTK-HNAT-BENCH-${{ github.run_id }}
           path: bench/
           if-no-files-found: error
           retention-days: 30
