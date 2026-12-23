@@ -1,50 +1,115 @@
 #!/bin/bash
-set -euo pipefail
+# Run every check and report all failures at once. Any failure blocks the firmware upload.
+set -uo pipefail
+cfg="$GITHUB_WORKSPACE/config/lede"
 logs="$GITHUB_WORKSPACE/build-logs"
 out="$GITHUB_WORKSPACE/firmware"
-mkdir "$out"
-cmp "$logs/kernel.config" build_dir/target-mipsel_*/linux-ramips_mt7621/linux-6.18*/.config
-root=(build_dir/target-mipsel_*/root-ramips)
-tree=$root
-test -s "$tree"/lib/modules/*/mtkhnat.ko*
-test -x "$tree/usr/sbin/usbmuxd"
-test -x "$tree/usr/bin/idevicepair"
-test -x "$tree/usr/sbin/xtables-nft-multi"
-test -x "$tree/usr/sbin/trojan-plus"
-test -x "$tree/etc/init.d/usbmuxd"
-test -s "$tree/etc/hotplug.d/usb/40-usbmuxd"
-test "$(stat -c %a "$tree/etc/shadow")" = 600
-awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"
-grep -F '192.168.5.1' "$tree/bin/config_generate"
-grep -F 'tcp_be_liberal=0' "$tree/etc/sysctl.d/30-mt7621-hnat.conf"
-awk '{gsub(/[\047\042]/, "")} /^config /{zone=($2=="zone"); wan=0}
-     zone && $2=="name" && $3=="wan"{wan=1}
-     wan && $2=="input" && $3=="REJECT"{safe=1}
-     $2~/^(fullcone6?|flow_offloading(_hw)?)$/ && $3==0{print; n++}
-     END{exit !(safe && n==4)}' "$tree/etc/config/firewall"
-cd bin/targets/ramips/mt7621
-for pkg in $(cat "$GITHUB_WORKSPACE/config/lede/required.txt"); do
-    grep -E "^$pkg[[:space:]]" *xiaomi_mi-router-3g.manifest
+kdir=$(echo build_dir/target-mipsel_*/linux-ramips_mt7621)
+tree=$(echo build_dir/target-mipsel_*/root-ramips)
+bin=bin/targets/ramips/mt7621
+manifest=$(echo $bin/*xiaomi_mi-router-3g.manifest)
+failed=0
+check() {
+    local name=$1
+    shift
+    if "$@"; then echo "ok: $name"; else echo "::error::Failed: $name"; failed=1; fi
+}
+
+# Keep evidence for a failed run. No file below holds the password hash.
+cp "$kdir"/linux-6.18*/.config "$logs/kernel-final.config"
+cp "$manifest" "$logs/"
+find "$tree" -printf '%m %s %P %l\n' | sort -k3 > "$logs/rootfs.list"
+
+check 'kernel config' python3 "$cfg/kconfig.py" "$logs/kernel.config" "$logs/kernel-final.config"
+
+module() {
+    test -s "$(echo "$tree"/lib/modules/6.18.*/"$1.ko")" && grep -rqx "$1" "$tree/etc/modules.d"
+}
+for m in mtkhnat mt753x mt7603e mt76x2e nft_fullcone nft_compat wireguard tun \
+         ipheth rndis_host cdc_ether cdc_ncm xhci-mtk-hcd; do
+    check "module $m" module "$m"
 done
-python3 - <<'PY'
-from pathlib import Path
-import tarfile
-def image(suffix):
-    path, = Path('.').glob('*xiaomi_mi-router-3g-' + suffix + '.bin')
-    print(path, path.stat().st_size)
-    return path
-k = image('squashfs-kernel1').read_bytes()
-u = image('squashfs-rootfs0').read_bytes()
-assert k.startswith(bytes.fromhex('27051956')) and len(k) <= 0x400000
-assert u.startswith(b'UBI#') and len(u) <= 0x7580000
-with tarfile.open(image('squashfs-sysupgrade')) as t:
-    base, = [s[:-7] for s in t.getnames() if s.endswith('/kernel')]
-    assert t.extractfile(base+'/kernel').read() == k
-    assert t.extractfile(base+'/root').read(4) == b'hsqs'
-PY
-cp *xiaomi_mi-router-3g-{squashfs-*,initramfs-kernel}.bin *xiaomi_mi-router-3g.manifest "$out/"
-cp "$logs"/{kernel.config,resolved.config,unresolved.txt} "$out/"
+
+for f in usr/sbin/{usbmuxd,xtables-nft-multi,trojan-plus,dnsmasq,ubiformat,wpad} \
+         usr/bin/{idevicepair,idevice_id,AdGuardHome,mosdns,xray,sing-box,hysteria,wg,zerotier-one} \
+         sbin/{swconfig,sysupgrade} etc/init.d/usbmuxd; do
+    check "executable $f" test -x "$tree/$f"
+done
+check 'usbmuxd hotplug' test -s "$tree/etc/hotplug.d/usb/40-usbmuxd"
+check 'NAND upgrade' grep -q 'xiaomi,mi-router-3g|' "$tree/lib/upgrade/platform.sh"
+
+# Every package requested in r3g.config must be installed. Other names are build switches.
+packages() {
+    local missing
+    missing=$(comm -23 \
+        <({ tr ' ' '\n' < "$cfg/required.txt"
+            sed -n 's/^CONFIG_PACKAGE_\(.*\)=y$/\1/p' "$cfg/r3g.config" |
+                grep -vE '_(INCLUDE|Nftables)_|^dnsmasq_full_'; } | sed '/^$/d' | sort -u) \
+        <(awk '{print $1}' "$manifest" | sort -u))
+    test -z "$missing" || { echo "missing from manifest:" $missing; return 1; }
+}
+check 'package manifest' packages
+
+root_hash() { awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"; }
+check 'shadow mode 600' test "$(stat -c %a "$tree/etc/shadow")" = 600
+check 'root credential from secret' root_hash
+no_match() { ! grep -rqE "$1" "$2"; }
+check 'first boot keeps the credential' no_match '/etc/shadow' "$tree/etc/uci-defaults"
+check 'LAN 192.168.5.1' grep -qF '192.168.5.1' "$tree/bin/config_generate"
+check 'strict TCP window' grep -q 'tcp_be_liberal=0' "$tree/etc/sysctl.d/30-mt7621-hnat.conf"
+swconfig_ports() {
+    (set +u
+     . "$tree/lib/ramips-switch.sh"
+     ramips_switch_map xiaomi,mi-router-3g
+     ramips_switch_lan_wan 'lan1 lan2' wan
+     test "$ramips_switch_ports" = ' 3:lan 2:lan 1:wan')
+}
+check 'swconfig ports' swconfig_ports
+
+# Both radios come up as open APs on LAN from the stock generator.
+wifi() {
+    local gen="$tree/lib/wifi/mac80211.sh"
+    test ! -e "$tree/etc/config/wireless" &&
+    test "$(grep -c "disabled='0'" "$gen")" = 2 &&
+    grep -q "network='lan'" "$gen" && grep -q 'encryption="none"' "$gen"
+}
+check 'factory Wi-Fi' wifi
+
+firewall() {
+    awk '/^[[:space:]]*#/{next}
+         {gsub(/[\047\042]/, "")}
+         /^config /{zone=($2=="zone"); wan=0}
+         zone && $2=="name" && $3=="wan"{wan=1}
+         wan && $2=="input" && $3=="REJECT"{safe=1}
+         $2=="dest_port" && $3~/^(22|80|443)$/{open=1}
+         $2~/^(fullcone6?|flow_offloading(_hw)?)$/ && $3==0{print; n++}
+         END{exit !(safe && !open && n==4)}' "$tree/etc/config/firewall"
+}
+check 'WAN closed, NAT1 and offload off' firewall
+
+dtb="$kdir/image-mt7621_xiaomi_mi-router-3g.dtb"
+nand=/nand@1e003000/partitions
+check 'DTB kernel partition' test "$(fdtget -t x "$dtb" $nand/partition@600000 reg)" = '600000 400000'
+check 'DTB ubi partition' test "$(fdtget -t x "$dtb" $nand/partition@a00000 reg)" = 'a00000 7580000'
+check 'DTB HNAT LAN' test "$(fdtget "$dtb" /hnat@1e100000 mtketh-lan)" = eth0.1
+check 'DTB HNAT WAN' test "$(fdtget "$dtb" /hnat@1e100000 mtketh-wan)" = eth0.2
+
+check 'NAND images' python3 "$cfg/images.py" $bin
+
+test "$failed" = 0 || exit 1
+set -e
+# The full initramfs is about 65 MiB. lzma-loader copies itself forward by only 24 MiB
+# and overwrites its own source, so that image cannot boot and is not delivered.
+mkdir "$out"
+cp $bin/*xiaomi_mi-router-3g-squashfs-*.bin "$manifest" "$out/"
+cp "$logs"/{kernel-final.config,resolved.config} "$out/"
 cd "$out"
-sha256sum *.bin *.manifest > SHA256SUMS
+sha256sum -- * > SHA256SUMS
 sha256sum -c SHA256SUMS
-cat SHA256SUMS
+{
+    echo "R3G LEDE $LEDE_REF, commit $GITHUB_SHA, run $GITHUB_RUN_ID"
+    echo '```'
+    stat -c '%n %s bytes' *.bin
+    cat SHA256SUMS
+    echo '```'
+} | tee -a "$GITHUB_STEP_SUMMARY"

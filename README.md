@@ -22,4 +22,8 @@ CI 检查 defconfig、缺失依赖和 TLS 冲突，再下载源码、准备内�
 
 出厂 LAN 192.168.5.1，root 来自 Actions Secret R3G_PASSWORD。沿用 mac80211 的双频 LAN 开放 AP 生成逻辑，仅修改出厂 LAN 回退值，不写入已有无线配置。WAN 输入保持拒绝。仅在隔离环境调试，立即修改 root 密码并为双频设置加密密码。固件含初始密码哈希，谨慎保管。
 
-CI 检查内核、模块、配对组件、manifest、uImage、UBI、sysupgrade tar、SquashFS 及 SHA256SUMS。initramfs 只供 RAM 启动。未经实机验证，不发布 Release。
+verify.sh 一次执行全部检查并汇总失败项，任一失败都不上传固件。检查范围包括内核配置语义、内核模块、可执行文件、r3g.config 与 required.txt 的全部软件包、默认设置、DTB 分区、uImage CRC、UBI 卷、sysupgrade tar 和 SHA256SUMS。
+
+生成 initramfs 时，LEDE 的 Kernel/Configure/Initramfs 会改写内核 .config 中的 INITRAMFS_*、RD_*，并连带选中 DECOMPRESS_*。kconfig.py 只允许预检快照与最终配置存在这些差异。
+
+完整版 initramfs 约 65 MiB。lzma-loader 仅向高地址搬移 24 MiB，搬移时会覆盖自身尚未读取的数据，无法启动，因此不随固件交付。RAM 启动使用独立的救援分支。未经实机验证，不发布 Release。
