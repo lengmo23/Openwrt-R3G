@@ -30,6 +30,7 @@ typedef u32 __be32;
 typedef u16 __be16;
 #define ETH_P_IP 0x0800
 #define ETH_P_IPV6 0x86dd
+#define ETH_P_PPP_SES 0x8864
 #define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
 #define fallthrough __attribute__((fallthrough))
@@ -145,19 +146,23 @@ static void native_entry(struct mtk_foe_entry *e, const struct r3g_flow *f)
 					     be32_to_cpu(f->dip), be16_to_cpu(f->dport)));
 	assert(!mtk_foe_entry_set_ipv4_tuple(&eth, e, 1, be32_to_cpu(f->new_sip), be16_to_cpu(f->new_sport),
 					     be32_to_cpu(f->new_dip), be16_to_cpu(f->new_dport)));
+	/* Same order as mtk_flow_offload_replace(). */
+	if (f->sid)
+		assert(!mtk_foe_entry_set_pppoe(&eth, e, f->sid));
 	assert(!mtk_foe_entry_set_dsa(&eth, e, f->port));
 }
 
 static void encoding(void)
 {
 	for (int udp = 0; udp < 2; udp++)
-		for (int port = 1; port <= 3; port++) {
+		for (int port = 0; port <= 3; port++) {	/* 0: PPPoE on wan */
 			struct r3g_flow f = flow;
 			struct foe_entry e;
 			struct mtk_foe_entry ref;
 			u32 a[20], b[20], ib2 = 4;
 
-			f.port = port;
+			f.port = port ? port : 1;
+			f.sid = port ? 0 : 0x1234;
 			f.udp = udp;
 			r3g_fill(&e, &f, 0x12345);
 			native_entry(&ref, &f);

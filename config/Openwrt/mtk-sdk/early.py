@@ -15,7 +15,8 @@ sdk = cache / "vendor"
 sdk.mkdir(exist_ok=True)
 files = {ETH+"mtk_ppe.c", ETH+"mtk_ppe.h", ETH+"mtk_eth_soc.c", ETH+"mtk_eth_soc.h",
          "net/netfilter/core.c", "net/netfilter/nf_tables_api.c", ETH+"mtk_ppe_offload.c", "net/Kconfig",
-         "include/linux/skbuff.h", "net/core/skbuff.c", "include/linux/netdevice.h"}
+         "include/linux/skbuff.h", "net/core/skbuff.c", "include/linux/netdevice.h",
+         "drivers/net/ppp/ppp_generic.c"}
 digests = here / "sdk.sha256"
 names = [line.split()[1] for line in digests.read_text().splitlines()]
 
@@ -122,6 +123,8 @@ with TemporaryDirectory() as tmp:
     rx = soc[soc.index("static int mtk_poll_rx("):]
     require(rx.index("skb_put(skb, pktlen);") < rx.index("rcu_dereference_bh(r3g_bound_rx)") <
             rx.index("eth_type_trans(skb, netdev)"), "translated frames must not reach the stack")
+    ppp = (root/"drivers/net/ppp/ppp_generic.c").read_text()
+    require("*rx = saved;\n\t\t\t}\n\t\t\tnetif_rx(skb);" in ppp, "PPPoE input loses the PPE slot")
     nft = (root/"net/netfilter/nf_tables_api.c").read_text()
     nft = nft[nft.index("static int nf_tables_commit(struct net *net"):]
     require(nft.index("net->nft.gencursor = nft_gencursor_next(net);") <

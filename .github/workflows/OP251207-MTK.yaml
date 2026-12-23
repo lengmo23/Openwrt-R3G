@@ -95,6 +95,7 @@ jobs:
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzz-r3g-index.patch" target/linux/ramips/patches-6.12/
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzz-r3g-owner.patch" target/linux/ramips/patches-6.12/
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzzz-r3g-wifi.patch" target/linux/ramips/patches-6.12/
+          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzzzz-r3g-ppp.patch" target/linux/ramips/patches-6.12/
           patch --batch --forward --fuzz=0 -p1 < "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/dts-owner.patch"
           install -Dm644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/r3g_audit.h" target/linux/ramips/files/drivers/net/ethernet/mediatek/r3g_audit.h
           for goal in tools/install toolchain/install target/linux/compile; do
@@ -175,7 +176,7 @@ jobs:
           test "$(tar xOf "$base-sysupgrade.bin" sysupgrade-xiaomi_mi-router-3g/root | head -c 4)" = hsqs
           "$GITHUB_WORKSPACE/openwrt/staging_dir/host/bin/fwtool" -i "$RUNNER_TEMP/meta.json" "$base-sysupgrade.bin"
           grep -F '"xiaomi,mi-router-3g"' "$RUNNER_TEMP/meta.json"
-          for p in kmod-r3g-hnat kmod-mt7603 kmod-mt76x2 wpad-basic-mbedtls iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq luci-base luci-mod-system luci-i18n-base-zh-cn uhttpd rpcd ubi-utils fwtool mtd; do
+          for p in kmod-r3g-hnat kmod-mt7603 kmod-mt76x2 wpad-basic-mbedtls ppp-mod-pppoe luci-proto-ppp iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq luci-base luci-mod-system luci-i18n-base-zh-cn uhttpd rpcd ubi-utils fwtool mtd; do
             grep -E "^${p}[[:space:]]" "$mf"
           done
           python3 - "$img" "$base-kernel1.bin" <<'PY'

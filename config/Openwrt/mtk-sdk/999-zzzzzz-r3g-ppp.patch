@@ -1,0 +1,31 @@
+R3G: keep the PPE slot of a received frame across PPPoE decapsulation.
+
+--- a/drivers/net/ppp/ppp_generic.c
++++ b/drivers/net/ppp/ppp_generic.c
+@@ -2624,13 +2624,24 @@
+ 		    READ_ONCE(ppp->npmode[npi]) != NPMODE_PASS) {
+ 			kfree_skb(skb);
+ 		} else {
++			struct r3g_rx_snapshot *rx = skb_ext_find(skb, SKB_EXT_R3G_RX);
++			struct r3g_rx_snapshot saved = {};
++			bool same = net_eq(ppp->ppp_net, dev_net(ppp->dev));
++
++			if (rx)
++				saved = *rx;
+ 			/* chop off protocol */
+ 			skb_pull_rcsum(skb, 2);
+ 			skb->dev = ppp->dev;
+ 			skb->protocol = htons(npindex_to_ethertype[npi]);
+ 			skb_reset_mac_header(skb);
+-			skb_scrub_packet(skb, !net_eq(ppp->ppp_net,
+-						      dev_net(ppp->dev)));
++			skb_scrub_packet(skb, !same);
++			/* The PPE slot of a PPPoE frame outlives decapsulation. */
++			if (rx && same) {
++				rx = skb_ext_add(skb, SKB_EXT_R3G_RX);
++				if (rx)
++					*rx = saved;
++			}
+ 			netif_rx(skb);
+ 		}
+ 	}

@@ -141,7 +141,7 @@
  	set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
  	set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
  	return -ETIMEDOUT;
-@@ -1408,8 +1421,19 @@ static int hnat_hw_init(u32 ppe_id)
+@@ -1408,8 +1421,25 @@ static int hnat_hw_init(u32 ppe_id)
  	hnat_hw_set_dft_cport(ppe_id);
  	hnat_hw_set_prot_3t(ppe_id);
  
@@ -157,13 +157,19 @@
 +		       BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN,
 +		       hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
 +		writel(0xffffffff, hnat_priv->ppe_base[ppe_id] + PPE_IP_PROT_CHK);
++		/* Output with DSA tag and PPPoE header: at most 1492 bytes of
++		 * IP. Longer frames go to the CPU, which fragments or answers.
++		 */
++		writel(0, hnat_priv->ppe_base[ppe_id] + PPE_MTU_DRP);
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_MTU_VLYR_1,
++			     GENMASK(13, 0), ETH_HLEN + 4 + 8 + 1492);
 +		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 0);
 +		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, KA_CFG, 0);
 +	}
  
  	dev_info(hnat_priv->dev, "PPE%d hwnat start\n", ppe_id);
  
-@@ -1544,8 +1568,8 @@ static void hnat_stop(u32 ppe_id)
+@@ -1544,8 +1574,8 @@ static void hnat_stop(u32 ppe_id)
  	/* Never recycle coherent storage while PPE may still own it.
  	 * Quarantine until a board reset. This intentionally leaks on timeout.
  	 */
@@ -174,7 +180,7 @@
  		dev_crit(hnat_priv->dev, "PPE busy: retaining DMA tables, reboot required\n");
  		return;
  	}
-@@ -1631,78 +1655,29 @@ static void hnat_release_netdev(void)
+@@ -1631,78 +1661,29 @@ static void hnat_release_netdev(void)
  		dev_put(hnat_priv->g_wandev);
  }
  
@@ -262,7 +268,7 @@
  	return 0;
  }
  
-@@ -1711,16 +1686,11 @@ int hnat_warm_init(void)
+@@ -1711,16 +1692,11 @@ int hnat_warm_init(void)
  	u32 foe_table_sz, foe_mib_tb_sz, ppe_id = 0;
  	int i;
  
@@ -281,7 +287,7 @@
  	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
  		foe_table_sz =
  			hnat_priv->foe_etry_num * sizeof(struct foe_entry);
-@@ -1752,15 +1722,13 @@ int hnat_warm_init(void)
+@@ -1752,15 +1728,13 @@ int hnat_warm_init(void)
  			mtk_set_ppe_pse_port_state(i, false);
  	}
  
@@ -301,7 +307,7 @@
  	.type   = HQOS_MAGIC_TAG,
  	.func   = mtk_hqos_ptype_cb,
  };
-@@ -1769,35 +1737,49 @@ static struct packet_type mtk_pack_type __read_mostly = {
+@@ -1769,35 +1743,49 @@ static struct packet_type mtk_pack_type __read_mostly = {
   * driver owns PPE, because hnat_probe refuses that configuration.
   */
  extern struct blocking_notifier_head r3g_fe_reset_chain;
@@ -374,7 +380,7 @@
  	return NOTIFY_OK;
  }
  
-@@ -1873,10 +1855,11 @@ static int hnat_probe(struct platform_device *pdev)
+@@ -1873,10 +1861,11 @@ static int hnat_probe(struct platform_device *pdev)
  		err = -EPROBE_DEFER;
  		goto err_out2;
  	}
@@ -389,7 +395,7 @@
  		put_device(&eth_pdev->dev);
  		return -EBUSY;
  	}
-@@ -1983,9 +1966,9 @@ static int hnat_probe(struct platform_device *pdev)
+@@ -1983,9 +1972,9 @@ static int hnat_probe(struct platform_device *pdev)
  	spin_lock_init(&hnat_priv->pppoe_br_lock);
  	INIT_LIST_HEAD(&hnat_priv->pppoe_br_list);
  
@@ -402,7 +408,7 @@
  
  	prop = of_find_property(np, "ext-devices", NULL);
  	for (name = of_prop_next_string(prop, NULL); name;
-@@ -2037,37 +2020,9 @@ static int hnat_probe(struct platform_device *pdev)
+@@ -2037,37 +2026,9 @@ static int hnat_probe(struct platform_device *pdev)
  	if (err)
  		goto err_out;
  
@@ -440,7 +446,7 @@
  	err = blocking_notifier_chain_register(&r3g_fe_reset_chain, &r3g_reset_nb);
  	if (err)
  		hnat_remove(pdev);
-@@ -2077,7 +2032,6 @@ err_out:
+@@ -2077,7 +2038,6 @@ err_out:
  	for (i = 0; i < CFG_PPE_NUM; i++)
  		hnat_stop(i);
  err_out1:
@@ -448,7 +454,7 @@
  	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
  		ext_entry = hnat_priv->ext_if[i];
  		ext_if_del(ext_entry);
-@@ -2094,31 +2048,15 @@ static void hnat_remove(struct platform_device *pdev)
+@@ -2094,31 +2054,15 @@ static void hnat_remove(struct platform_device *pdev)
  	int i;
  
  	blocking_notifier_chain_unregister(&r3g_fe_reset_chain, &r3g_reset_nb);

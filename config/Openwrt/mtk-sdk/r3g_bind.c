@@ -18,10 +18,12 @@
  * instead of the stack. Until the PPE stamped a hit it only gets copies.
  */
 #include <linux/debugfs.h>
+#include <linux/if_arp.h>
 #include <linux/if_bridge.h>
 #include <linux/netfilter_bridge.h>
 #include <linux/seq_file.h>
 #include <net/arp.h>
+#include <net/gso.h>
 #include <net/ip.h>
 #include <net/netfilter/nf_conntrack.h>
 #include <net/netfilter/nf_conntrack_core.h>
@@ -123,11 +125,39 @@ static bool r3g_from_br_nf(const struct sk_buff *skb)
 #endif
 }
 
-/* The L3 ingress device must be the physical port, or its plain bridge. */
+/* The PPE limits PPPoE output to this, see hnat_hw_init(). */
+#define R3G_PPP_MTU 1492
+
+/* Port 1 if this is a PPPoE session directly on wan. Fills the L2 rewrite. */
+static int r3g_pppoe(const struct net_device *dev, struct r3g_flow *f)
+{
+	static const u8 none[ETH_ALEN];
+	struct net_device_path_stack stack = {};
+	struct net_device_path *path = stack.path;
+
+	if (dev->type != ARPHRD_PPP || dev_fill_forward_path(dev, none, &stack) ||
+	    stack.num_paths != 3 || path->type != DEV_PATH_PPPOE ||
+	    path->encap.proto != htons(ETH_P_PPP_SES) || !path->encap.id ||
+	    !path[1].dev || !netif_running(path[1].dev) || !netif_carrier_ok(path[1].dev))
+		return 0;
+	f->sid = path->encap.id;
+	ether_addr_copy(f->dmac, path->encap.h_dest);
+	ether_addr_copy(f->smac, path[1].dev->dev_addr);
+	memmove(path, path + 1, 2 * sizeof(*path));
+	stack.num_paths = 2;
+	return r3g_wired_port(&stack, hnat_priv->eth->netdev[0]) == 1;
+}
+
+/* The L3 ingress device must be the physical port, its plain bridge or, for
+ * the WAN port, a PPPoE session on it.
+ */
 static bool r3g_ingress_ok(struct net_device *in, int port)
 {
 	struct net_device *dev;
+	struct r3g_flow f;
 
+	if (in->type == ARPHRD_PPP)
+		return r3g_pppoe(in, &f) == port;
 	if (!netif_is_bridge_master(in))
 		return r3g_user_port(in) == port;
 	if (br_vlan_enabled(in))
@@ -186,14 +216,20 @@ static bool r3g_ct_ok(const struct nf_conn *ct)
 static bool r3g_still_valid(const struct r3g_binding *b)
 {
 	struct net_device *ap;
+	struct r3g_flow f;
 	u8 ha[ETH_ALEN] __aligned(2);
 
 	if (b->up && !READ_ONCE(wifi_up))
 		return false;
 
 	if (!r3g_ct_ok(b->ct) || !dst_check(b->dst, 0) ||
-	    !netif_running(b->dst->dev) || !netif_carrier_ok(b->dst->dev) ||
-	    b->neigh->dead || !(READ_ONCE(b->neigh->nud_state) & NUD_VALID))
+	    !netif_running(b->dst->dev) || !netif_carrier_ok(b->dst->dev))
+		return false;
+	if (!b->neigh)
+		return r3g_pppoe(b->dst->dev, &f) == b->flow.port && f.sid == b->flow.sid &&
+		       ether_addr_equal(f.dmac, b->flow.dmac) &&
+		       ether_addr_equal(f.smac, b->flow.smac);
+	if (b->neigh->dead || !(READ_ONCE(b->neigh->nud_state) & NUD_VALID))
 		return false;
 	neigh_ha_snapshot((char *)ha, b->neigh, b->dst->dev);
 	return ether_addr_equal(ha, b->flow.dmac) &&
@@ -217,7 +253,8 @@ static void r3g_release(u32 slot)
 		b->ct->proto.tcp.seen[1].td_maxwin = 0;
 		spin_unlock(&b->ct->lock);
 	}
-	neigh_release(b->neigh);
+	if (b->neigh)
+		neigh_release(b->neigh);
 	dst_release(b->dst);
 	nf_ct_put(b->ct);
 	kfree_rcu(b, rcu);
@@ -490,7 +527,7 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 	struct dst_entry *dst = skb_dst(skb);
 	enum ip_conntrack_info info;
 	struct r3g_binding *b;
-	struct neighbour *n;
+	struct neighbour *n = NULL;
 	struct nf_conn *ct;
 	struct rtable *rt;
 	__be32 nexthop;
@@ -515,7 +552,8 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 		return;
 	}
 	if (!state->in || !state->out || !dst || dst->dev != state->out ||
-	    dst_xfrm(dst) || dst->lwtstate || dst_mtu(dst) < state->in->mtu) {
+	    dst_xfrm(dst) || dst->lwtstate ||
+	    dst_mtu(dst) < (dst->dev->type == ARPHRD_PPP ? R3G_PPP_MTU : state->in->mtu)) {
 		count(S_ROUTE);
 		return;
 	}
@@ -531,15 +569,19 @@ static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
 		count(S_PACKET);
 		goto free;
 	}
-	nexthop = rt_nexthop(rt, ip_hdr(skb)->daddr);
-	n = neigh_lookup(&arp_tbl, &nexthop, dst->dev);
-	if (!n) {
-		count(S_ROUTE);
-		goto free;
+	if (dst->dev->type == ARPHRD_PPP) {
+		b->flow.port = r3g_pppoe(dst->dev, &b->flow);
+	} else {
+		nexthop = rt_nexthop(rt, ip_hdr(skb)->daddr);
+		n = neigh_lookup(&arp_tbl, &nexthop, dst->dev);
+		if (!n) {
+			count(S_ROUTE);
+			goto free;
+		}
+		neigh_ha_snapshot((char *)b->flow.dmac, n, dst->dev);
+		ether_addr_copy(b->flow.smac, dst->dev->dev_addr);
+		b->flow.port = r3g_egress_port(dst->dev, b->flow.dmac, &b->ap);
 	}
-	neigh_ha_snapshot((char *)b->flow.dmac, n, dst->dev);
-	ether_addr_copy(b->flow.smac, dst->dev->dev_addr);
-	b->flow.port = r3g_egress_port(dst->dev, b->flow.dmac, &b->ap);
 	b->up = rx->ingress == R3G_WIFI;
 	b->probed = jiffies - HZ;
 	if (!is_valid_ether_addr(b->flow.dmac) ||
@@ -592,7 +634,8 @@ put_all:
 	nf_ct_put(ct);
 	dst_release(dst);
 put_neigh:
-	neigh_release(n);
+	if (n)
+		neigh_release(n);
 free:
 	kfree(b);
 }
@@ -643,7 +686,7 @@ static unsigned int r3g_prerouting(void *priv, struct sk_buff *skb,
 	const struct iphdr *ip;
 	const __be16 *ports;
 	struct sk_buff *copy;
-	int i, len = 0;
+	int i, mtu, len = 0;
 	u32 slot, epoch;
 	bool again;
 
@@ -676,6 +719,10 @@ static unsigned int r3g_prerouting(void *priv, struct sk_buff *skb,
 		b = rcu_dereference(binds[slot + i]);
 		if (!b || !b->up || READ_ONCE(b->dead) || !r3g_is_flow(b, ip, ports))
 			continue;
+		/* The PPE would return an oversized frame from no known port. */
+		mtu = dst_mtu(b->dst);
+		if (skb_is_gso(skb) ? !skb_gso_validate_network_len(skb, mtu) : skb->len > mtu)
+			return NF_ACCEPT;
 		if (ip->protocol == IPPROTO_TCP) {
 			if (!b->probes) {
 				b->seq = ntohl(th->seq);
@@ -801,6 +848,9 @@ static int status_show(struct seq_file *m, void *v)
 		   r3g_rd(R3G_GDM1), r3g_rd(R3G_PPE + PPE_GLO_CFG),
 		   r3g_rd(R3G_PPE + PPE_FLOW_CFG), r3g_rd(R3G_PPE + PPE_TB_CFG),
 		   r3g_rd(R3G_PPE + PPE_CAH_CTRL));
+	seq_printf(m, "mtu_drop %08x\nmtu_0_1 %08x\nmtu_2_3 %08x\n",
+		   r3g_rd(R3G_PPE + PPE_MTU_DRP), r3g_rd(R3G_PPE + PPE_MTU_VLYR_0),
+		   r3g_rd(R3G_PPE + PPE_MTU_VLYR_1));
 	for (i = 0; i < S_MAX; i++)
 		seq_printf(m, "%s %d\n", stat_name[i], atomic_read(&stat[i]));
 	seq_printf(m, "wifi %d\nwifi_up %d\n", READ_ONCE(wifi), READ_ONCE(wifi_up));
@@ -821,9 +871,9 @@ static int bindings_show(struct seq_file *m, void *v)
 		const struct r3g_flow *f = &binds[slot]->flow;
 		__be32 a[4] = { htonl(f->sip), htonl(f->dip), htonl(f->new_sip), htonl(f->new_dip) };
 
-		seq_printf(m, "%u %s %pI4:%u>%pI4:%u nat %pI4:%u>%pI4:%u port %u ib1 %08x%s%s%s\n",
+		seq_printf(m, "%u %s %pI4:%u>%pI4:%u nat %pI4:%u>%pI4:%u port %u sid %u ib1 %08x%s%s%s\n",
 			   slot, f->udp ? "udp" : "tcp", &a[0], f->sport, &a[1], f->dport,
-			   &a[2], f->new_sport, &a[3], f->new_dport, f->port,
+			   &a[2], f->new_sport, &a[3], f->new_dport, f->port, f->sid,
 			   READ_ONCE(ppe.table[slot].info_blk1),
 			   binds[slot]->ap ? " " : "", binds[slot]->ap ? binds[slot]->ap->name : "",
 			   !binds[slot]->up ? "" : binds[slot]->hit ? " from-wifi" : " from-wifi-probing");

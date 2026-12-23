@@ -329,6 +329,26 @@ Unproven assumptions: PSE port 4 accepts QDMA frames with this tag, a bound entr
 removes the tag, and checksum offload and TSO work through the PPE. Switch:
 `echo 0 > /sys/module/mtkhnat/parameters/wifi_up`.
 
+### PPPoE on wan (not run on hardware yet)
+
+IPv4 over one PPPoE session directly on `wan`, no VLAN and no multilink. The
+entry carries the session ID and the peer MAC from `dev_fill_forward_path()`, as
+the native driver encodes it. PPP scrubs skb extensions, so
+`999-zzzzzz-r3g-ppp.patch` keeps the PPE slot of a received frame. The one second
+scan compares session, peer and wan MAC; taking the PPP netdev down revokes at
+once.
+
+The PPE counts the DSA tag and the PPPoE header as two layers. The two layer
+limit is set to 1492 bytes of IP, the native driver would let 1500 pass. Longer
+frames go to the CPU. Sessions with a smaller MTU stay in software. The PPE does
+not check the session ID of received frames.
+
+### L2TP
+
+Not possible on MT7621. A V1 entry has fields for DS-Lite and 6RD tunnels only, no
+L2TP header, session or outer UDP port, and neither the LEDE MT7621 driver nor
+the SDK mentions L2TP. These flows stay in software.
+
 ### Revocation
 
 A binding pins its conntrack, route and neighbour. nftables commits and link,
@@ -358,7 +378,7 @@ table, no CAH_DBG reads or line locking, no FE_GLO_CFG writes.
 - Every nftables commit revokes everything, including dnsmasq or proxy nftset
   updates. Frequent updates cost throughput, not correctness.
 - A deleted conntrack can keep forwarding for up to about one second.
-- Conntrack accounting misses hardware packets. IPv6, PPPoE and VLAN are not
+- Conntrack accounting misses hardware packets. IPv6, VLAN and L2TP are not
   accelerated.
 
 ### Bench images
@@ -410,5 +430,11 @@ returns to software forwarding.
    from-wifi-probing, then from-wifi, and `wifi_up_tx` grows. Capture on the WAN
    side: no VLAN tag, correct checksums, segments within the MTU. A
    `wifi_up_repeat` near `wifi_up_tx` means the PPE loses frames.
-9. Unload and reload the module under load. Then 24 h mixed traffic.
+9. PPPoE on wan, TCP and UDP both ways: `bindings` shows the session as `sid`.
+   Record `mtu_drop`, `mtu_0_1` and `mtu_2_3`. Full size TCP must not raise
+   softirq load; if it does, the PPE counts the frame length differently. From a
+   LAN host `ping -M do -s 1472` must report "frag needed", and a bound UDP flow
+   with 1500 byte packets must still arrive (fragmented). Redial: the old session
+   ID never appears on the wire again.
+10. Unload and reload the module under load. Then 24 h mixed traffic.
    `quarantined` must stay 0. Any "PPE disabled until reboot" is a stop.

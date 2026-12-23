@@ -25,6 +25,6 @@ code += cut(ppe_h, "enum {\n\tMTK_PPE_CPU_REASON", "};\n") if "enum {\n\tMTK_PPE
 code += soc_h[soc_h.index("static inline u32 mtk_get_ib1_ts_mask("):
               soc_h.index("}\n", soc_h.index("static inline u32 mtk_get_ib2_multicast_mask(")) + 2]
 code += "static inline struct mtk_foe_mac_info *\n" + cut(ppe_c, "mtk_foe_entry_l2(struct", "\n}\n")
-for fn in ["prepare", "set_ipv4_tuple", "set_dsa"]:
+for fn in ["prepare", "set_ipv4_tuple", "set_pppoe", "set_dsa"]:
     code += "static " + cut(ppe_c, "int mtk_foe_entry_%s(" % fn, "\n}\n")
 (out/"native.h").write_text(code)

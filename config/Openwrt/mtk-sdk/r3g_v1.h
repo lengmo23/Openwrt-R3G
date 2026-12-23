@@ -10,6 +10,7 @@ struct r3g_flow {
 	u16 sport, dport, new_sport, new_dport;
 	u8 smac[6], dmac[6];
 	u8 port, udp, dscp;
+	u16 sid;	/* PPPoE session of the egress, or 0 */
 };
 
 enum r3g_hold { R3G_HOLD_INIT = 1, R3G_HOLD_LINK = 2, R3G_HOLD_RESET = 4,
@@ -83,6 +84,8 @@ static void r3g_fill(struct foe_entry *e, const struct r3g_flow *f, u32 stamp)
 	h->dmac_lo = f->dmac[4] << 8 | f->dmac[5];
 	h->smac_hi = (u32)f->smac[0] << 24 | f->smac[1] << 16 | f->smac[2] << 8 | f->smac[3];
 	h->smac_lo = f->smac[4] << 8 | f->smac[5];
+	h->pppoe_id = f->sid;
+	e->bfib1.psn = !!f->sid;
 	e->bfib1.time_stamp = stamp & 0x7fff;
 	e->bfib1.vlan_layer = 1;
 	e->bfib1.cah = 1;
