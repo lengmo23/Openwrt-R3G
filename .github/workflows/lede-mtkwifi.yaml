@@ -1,15 +1,15 @@
-name: LEDE MT7621 R3G
+name: LEDE MT7621 R3G vendor Wi-Fi
 
 on:
   workflow_dispatch:
   push:
-    branches: [experimental/lede-mt7621]
+    branches: [experimental/lede-mt7621-mtkwifi]
 
 permissions:
   contents: read
 
 concurrency:
-  group: lede-mt7621-${{ github.ref }}
+  group: lede-mtkwifi-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -19,7 +19,69 @@ env:
   TZ: Asia/Shanghai
 
 jobs:
+  driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install the cross compiler
+        run: |
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -yq --no-install-recommends \
+            gcc-mipsel-linux-gnu gawk flex bison bc libssl-dev libelf-dev libncurses-dev patch kmod rsync
+          sudo mkdir -p /workdir && sudo chown "$(id -u):$(id -g)" /workdir
+          mkdir -p build-logs
+
+      - name: Fetch fixed LEDE
+        run: |
+          git init -q /workdir/openwrt && cd /workdir/openwrt
+          git fetch -q --depth 1 https://github.com/coolsnowwolf/lede.git "$LEDE_REF"
+          git checkout -q --detach FETCH_HEAD
+          printf '%s\n' CONFIG_TARGET_ramips=y CONFIG_TARGET_ramips_mt7621=y \
+            CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y \
+            CONFIG_PACKAGE_kmod-mt7603e=y CONFIG_PACKAGE_kmod-mt76x2e=y > .config
+          make defconfig FORCE=1 > "$GITHUB_WORKSPACE/build-logs/defconfig.log" 2>&1
+          grep -E '^CONFIG_PACKAGE_kmod-mt76(03|x2)e=y' .config
+
+      # Kernel tree for this quick check only. The firmware job always builds from scratch.
+      - name: Reuse the prepared check kernel
+        uses: actions/cache@v4
+        with:
+          path: /workdir/check/linux
+          key: lede-check-kernel-${{ env.LEDE_REF }}-1
+
+      - name: Build the kernel and both vendor drivers
+        run: |
+          mkdir -p /workdir/check
+          bash config/lede/mtkwifi/driver.sh /workdir/openwrt /workdir/check
+
+      - name: Export kernel headers
+        if: always()
+        run: |
+          mkdir -p headers
+          cd /workdir/check/linux
+          tar cJf "$GITHUB_WORKSPACE/headers/linux-headers.tar.xz" .config Module.symvers include arch/mips/include \
+            scripts/basic scripts/mod
+
+      - name: Upload kernel headers and logs
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: R3G-LEDE-mtkwifi-check-${{ github.run_id }}
+          path: |
+            headers/
+            build-logs/
+          retention-days: 3
+
   build:
+    needs: driver
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     defaults:
