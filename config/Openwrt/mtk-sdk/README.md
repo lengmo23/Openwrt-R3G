@@ -235,8 +235,25 @@ prove the timing of a successful CAH_X_MODE pulse or make SDK activation safe.
 
 ## Vendor-owned plain IPv4 path
 
-Status: source, host tests and local type checks only until the CI run for
-this revision has passed. Nothing here has run on a router. Bench use only.
+Status: first run on an R3G on 2026-12-24, image from commit c0f6192 (run
+51429153252). Bench use only.
+
+- WAN DHCP, LAN lan1, plain IPv4: TCP and UDP flows bound in both directions and
+  their hardware timestamps advanced. During a download the switch port sent
+  about 77 MiB/s while the CPU sent less than 1 KiB/s on it.
+- `revoke-test.sh`, 5 rounds: after an nftables drop rule for the client, 530 to
+  636 packets per round reached the rule and 0 unicast packets left the port
+  outside the CPU path in the following 2 s. No quarantine.
+- The same with 100 rounds: 100 valid, 0 suspicious, no quarantine. The counters
+  agree: 105 rounds of 3 commits are 315 flushes and epoch 632, and 761 bound
+  minus 758 revoked leaves the 3 active entries.
+- One module unload and reload during a download: unloaded, forwarding ran on the
+  CPU at 25 to 27 % sirq; reloaded, 6 flows bound again at 0 % sirq, GDM1 back on
+  the PPE, no hold or quarantine, no kernel error. Throughput was not noted.
+
+Not covered yet: the 1000 rounds of the plan, a packet capture, constant-rate UDP (TCP backs off
+after the drop), the instant between commit and the first counter read, link
+changes, conntrack deletion, FE reset, repeated module reloads and long runs.
 
 ### Ownership
 
@@ -330,7 +347,7 @@ returns to software forwarding.
    them. During iperf3, softirq load drops and `rate_reached` stops growing.
    Capture on both sides: addresses, ports, checksums, TTL minus one, MACs.
 4. Same with software routing only (module absent) as the reference.
-5. Under load, add an nft drop rule for the bound flow. Forwarding must stop
+5. `revoke-test.sh` automates the counter part of this. Under load, add an nft drop rule for the bound flow. Forwarding must stop
    at once and stay stopped. Repeat 1000 times with changing flows, and with
    `conntrack -D` (limit one second). One forwarded packet afterwards fails V1
    erasure, and this design with it.
