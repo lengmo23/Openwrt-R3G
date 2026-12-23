@@ -31,7 +31,14 @@ struct net_device { int dummy; };
 """
     code += sdk[sdk.index("#if defined(CONFIG_MEDIATEK_NETSYS_V3)"):sdk.index("struct mib_entry {")]
     code += net[net.index("enum net_device_path_type {"):net.index("struct net_device_path_ctx {")]
-    code += Path(__file__).with_name("wired.c").read_text()
+    code += """
+#define MTK_RXD4_FOE_ENTRY 0x3fffU
+#define MTK_RXD4_PPE_CPU_REASON (31U << 14)
+#define RX_DMA_GET_SPORT(x) (((x) >> 19) & 7)
+#define RX_DMA_SPECIAL_TAG (1U << 22)
+"""
+    for name in ("wired.c", "cases.h"):
+        code += Path(__file__).with_name(name).read_text()
     code += """
 _Static_assert(MAX_PPE_NUM == 1 && sizeof(struct foe_entry) == 80, "NETSYS V1");
 #define CHECK(member, offset) _Static_assert(__builtin_offsetof(struct foe_entry, ipv4_hnapt.member) == offset, #member)
@@ -57,7 +64,9 @@ int main(void) {
     if (r3g_wired_port(&s, &mac)) return 3;
     s.num_paths = 2;
     s.path[0].type = DEV_PATH_BRIDGE;
-    return r3g_wired_port(&s, &mac);
+    if (r3g_wired_port(&s, &mac)) return 4;
+    struct net_device bridge = {0};
+    return r3g_cases(&bridge, &user, &mac);
 }
 """
     unit = root / "probe.c"
@@ -65,8 +74,4 @@ int main(void) {
     flags = ["-std=gnu11", "-Wall", "-Werror", str(unit)]
     subprocess.run(["gcc", *flags, "-o", root / "test"], check=True)
     subprocess.run([root / "test"], check=True)
-    print("Host: V1 FOE offsets and direct DSA path cases passed", flush=True)
-    if len(sys.argv) == 1:
-        subprocess.run(["mipsel-linux-gnu-gcc", "-march=mips32r2", "-msoft-float",
-                        *flags, "-c", "-o", root / "probe.o"], check=True)
-        subprocess.run(["file", root / "probe.o"], check=True)
+    print("Host: V1 FOE offsets and DSA, bridge, RX and reset cases passed", flush=True)

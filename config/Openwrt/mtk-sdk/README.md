@@ -51,7 +51,7 @@ gate; do not load old binary modules or publish unverified firmware.
 
 ## Direct wired path probe
 
-CI now runs probe.py with gcc and gcc-mipsel-linux-gnu. It checks pinned
+The first probe used gcc and gcc-mipsel-linux-gnu. It checks pinned
 declarations extracted from SDK hnat.h and upstream Linux netdevice.h,
 runs host tests and compiles a standalone little-endian MIPS32r2 object.
 The object is discarded. This checks neither a complete kernel ABI nor a
@@ -60,7 +60,7 @@ working module. The original failed patch replay remains reproducible manually.
 SDK patches 999-hnat-03 through 08 introduce the old path API and VLAN,
 bridge, PPPoE, DSA and macvlan support. Linux 6.12 net/dsa/user.c already
 returns the user port and advances to the conduit in dsa_user_fill_forward_path.
-wired.c models only the direct DSA to Ethernet case from 07. A zero result
+The first test covered the direct DSA to Ethernet case from 07. A zero result
 must leave the packet in software. Bridge and tagged paths need separate
 handling before ordinary br-lan traffic can be accelerated. No hooks are
 registered. Native PPE remains the sole owner. The SDK reset notifier
@@ -75,3 +75,26 @@ depends on vendor debugfs QDMA queues, hnat_setting, iptables DSCP and
 IPv6 packet marks. Verify queue semantics and firewall4 mark ownership
 before adding a UI. Keep software and hardware flow offload disabled in
 any future SDK runtime test, and exclude native PPE initialization first.
+
+## Kernel compilation experiment
+
+The current job builds the clean OpenWrt toolchain and R3G kernel with the
+migration config and Full Cone overlay. It then builds adapter.ko against
+the generated kernel and attempts all six objects from the pinned vendor
+Makefile with Kbuild keep-going enabled. Only diagnostics are uploaded.
+No modules are installed, no firmware is assembled and no runtime hardware
+access is enabled. An SDK failure leaves the workflow red.
+
+The host tests now accept an untagged bridge path only for LAN 2/3.
+The V1 source port occupies bits 19–21. Bit 22 is RX_DMA_SPECIAL_TAG,
+not part of the SDK's four-bit sport value. The RX record is a private
+snapshot, never a write into skb headroom. Its epoch must be checked
+again under serialization before committing an entry.
+
+The reset gate is an isolated model. Real integration must quiesce before
+mtk_prepare_for_reset, drain in-flight operations, and resume only after
+verified hardware and table reinitialization. The SDK uses a vendor
+MTK_FE_RESET_NAT_DONE event for hnat_warm_init. Native mtk_pending_work
+does not provide it. Never fabricate the event or enable both owners.
+The adapter has no packet hooks or reset notifier and does not link to
+the vendor module. Passing its tests does not establish working HNAT.
