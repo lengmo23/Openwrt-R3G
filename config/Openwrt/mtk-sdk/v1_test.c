@@ -80,6 +80,7 @@ static void r3g_wr(u32 r, u32 v)
 {
 	if (r == R3G_PPE + PPE_CAH_CTRL && (v & CAH_X_MODE)) {
 		/* Input must be off and the scanner stopped whenever we rely on it. */
+		assert((regs[R3G_GDM1 / 4] & 0xffff) != BITS_GDM_ALL_FRC_P_PPE);
 		pulses++;
 		busy_from = busy_after_pulse;
 		if (writeback >= 0)
@@ -248,6 +249,95 @@ static void wifi_frames(void)
 	assert(!r3g_wifi_match(frame, sizeof(frame), &f));
 }
 
+/* Slots read from debugfs on an R3G, image from c0f6192, 2026-12-24. Addresses
+ * of the bench LAN and WAN only. The PPE may use either of two ways.
+ */
+static void hashing(void)
+{
+	static const struct { u32 slot, sip, dip; u16 sport, dport; } seen[] = {
+		{ 5400, 0xc0a80570, 0x0acaec61, 57664, 443 },
+		{ 5648, 0x0acaec61, 0xc0a86496, 443, 57664 },
+		{ 6516, 0xc0a80570, 0x0ac51ce4, 56555, 54965 },
+		{ 7578, 0x0ac51ce4, 0xc0a86496, 54965, 56555 },
+		{ 7719, 0xc0a80570, 0x65430830, 56542, 22830 },
+		{ 1850, 0x65430830, 0xc0a86496, 22830, 56542 } };
+
+	for (u32 i = 0; i < sizeof(seen) / sizeof(seen[0]); i++) {
+		u32 h = r3g_hash(seen[i].sip, seen[i].dip, seen[i].sport, seen[i].dport, 8192);
+
+		assert(!(h & 1) && (h | 1) == (seen[i].slot | 1));
+	}
+}
+
+static void place(void)
+{
+	struct r3g_ppe p = fresh();
+	struct r3g_flow f = flow;
+	struct foe_entry e;
+
+	/* Overwrites a learned entry while input is off, cached copy included. */
+	f.port = 2;
+	r3g_fill(&e, &f, 5);
+	dram[9].info_blk1 = cache[9].info_blk1 = 1U << 28;
+	cached[9] = 1;
+	busy_from = 3;
+	assert(!r3g_place(&p, 9, &e) && pulses == 1 && waits >= 3 && forwards(9) && forwards(0));
+	assert(!memcmp(&dram[9], &e, sizeof(e)));
+
+	/* Engine never idles: nothing is written, forwarding state is kept. */
+	p = fresh();
+	stuck = 1;
+	assert(r3g_place(&p, 9, &e) && !pulses && !forwards(9));
+	stuck = 0;
+	assert(forwards(0) && !p.quarantined);
+
+	/* A hold stays in force. */
+	p = fresh();
+	p.hold = R3G_HOLD_RESET;
+	assert(!r3g_place(&p, 9, &e) && !forwards(9));
+}
+
+static void repeats(void)
+{
+	u32 next = 0xfffffff0, ack = 5;
+
+	assert(!r3g_repeat(&next, &ack, 0xfffffff0, 5, 100) && next == 84);	/* wraps */
+	assert(r3g_repeat(&next, &ack, 0xfffffff0, 5, 100));	/* retransmission */
+	assert(r3g_repeat(&next, &ack, 20, 9, 10) && next == 84 && ack == 5);
+	assert(!r3g_repeat(&next, &ack, 84, 5, 1000) && next == 1084);
+	assert(r3g_repeat(&next, &ack, 1084, 5, 0));		/* duplicate ACK */
+	assert(!r3g_repeat(&next, &ack, 1084, 6, 0) && ack == 6 && next == 1084);
+	assert(!r3g_repeat(&next, &ack, 1084, 6, 1) && next == 1085);
+}
+
+/* A CPU checked slot that survives is reported in the table, not fatal. */
+static void soft_erase(void)
+{
+	unsigned long v[N / 8 / sizeof(long)] = {0}, s[N / 8 / sizeof(long)] = {0};
+	struct r3g_ppe p = fresh();
+
+	p.soft = s;
+	set(3, v);
+	set(5, v);
+	set(3, s);
+	writeback = 3;
+	/* Nothing wired forwards while it survives, whoever asks for input. */
+	assert(!r3g_erase(&p, v) && !p.quarantined && p.hold == R3G_HOLD_SOFT);
+	r3g_feed(&p, 1);
+	assert(dram[3].bfib1.state == BIND && !forwards(3) && !forwards(5) && !forwards(0));
+	writeback = -1;
+	assert(!r3g_erase(&p, v) && dram[3].bfib1.state == INVALID && !forwards(0));
+	p.hold &= ~R3G_HOLD_SOFT;	/* the caller found no survivor left */
+	r3g_feed(&p, 1);
+	assert(forwards(0) && !forwards(3) && !forwards(5));
+
+	/* The same event on a wired victim still ends hardware forwarding. */
+	p = fresh();
+	p.soft = s;
+	writeback = 5;
+	assert(r3g_erase(&p, v) && p.quarantined && !forwards(5) && !forwards(0));
+}
+
 static void tuples(void)
 {
 	struct foe_entry e;
@@ -349,10 +439,15 @@ int main(void)
 	assert(r3g_candidate(2, 2, 1, 2) && r3g_candidate(2, 2, 3, 1));
 	assert(!r3g_candidate(2, 4, 1, 2) && !r3g_candidate(3, 3, 1, 2) && !r3g_candidate(2, 2, 2, 3));
 	assert(r3g_candidate(2, 2, 1, R3G_WIFI) && !r3g_candidate(2, 4, 1, R3G_WIFI) &&
-	       !r3g_candidate(2, 2, 2, R3G_WIFI) && !r3g_candidate(2, 2, R3G_WIFI, 1));
+	       !r3g_candidate(2, 2, 2, R3G_WIFI) && !r3g_candidate(2, 2, R3G_WIFI, 2) &&
+	       r3g_candidate(2, 2, R3G_WIFI, 1) && !r3g_candidate(2, 4, R3G_WIFI, 1));
 	encoding();
 	wifi_encoding();
 	wifi_frames();
+	hashing();
+	place();
+	soft_erase();
+	repeats();
 	tuples();
 	erase();
 	feed();

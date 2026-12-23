@@ -303,8 +303,31 @@ bytes). If no usable frame ever returns, the module clears its `wifi` parameter
 and Wi-Fi goes back to software. The switch also works by hand, within a second:
 `echo 0 > /sys/module/mtkhnat/parameters/wifi`.
 
-Wi-Fi to WAN stays in software. It needs a transmit path into the PPE. Frames
-also skip GRO on this path, so the gain has to be measured, not assumed.
+Frames skip GRO on this path, so the gain has to be measured, not assumed.
+
+### Wi-Fi to WAN (not run on hardware yet)
+
+Only TCP and UDP flows whose download direction is already bound to an AP. Once
+a second one packet per flow is marked in prerouting and passes the ruleset.
+Postrouting then writes the bound entry itself, because the PPE never saw the
+flow. `r3g_hash()` finds the slot; `v1_test.c` checks it against six slots read
+on an R3G, one of which sat in the second way.
+
+Later frames of that flow leave the stack in prerouting. They go to eth0 with
+VLAN tag 0x1008, and `mtk_tx_set_dma_desc_v1()` sends frames with that tag to PSE
+port 4 (PPE), as the MT7621 vendor driver does. Until the PPE stamped a hit it
+gets copies only, at most ten a second, and the originals stay in software. Four
+flows without any hit clear `wifi_up`. TCP segments and ACKs seen before always
+take the software path, so frames lost behind the PPE slow a connection down but
+do not stall it. UDP has no such check.
+
+GMAC1 on PDMA does not stop these frames. Revocation therefore first stops
+feeding the flow. If a frame still in the ring refreshes the entry, wired input
+stays off (`hold` 8) and the entry is erased again 20 ms later.
+
+Unproven assumptions: PSE port 4 accepts QDMA frames with this tag, a bound entry
+removes the tag, and checksum offload and TSO work through the PPE. Switch:
+`echo 0 > /sys/module/mtkhnat/parameters/wifi_up`.
 
 ### Revocation
 
@@ -335,8 +358,8 @@ table, no CAH_DBG reads or line locking, no FE_GLO_CFG writes.
 - Every nftables commit revokes everything, including dnsmasq or proxy nftset
   updates. Frequent updates cost throughput, not correctness.
 - A deleted conntrack can keep forwarding for up to about one second.
-- Conntrack accounting misses hardware packets. IPv6, PPPoE, VLAN and
-  Wi-Fi uploads are not accelerated.
+- Conntrack accounting misses hardware packets. IPv6, PPPoE and VLAN are not
+  accelerated.
 
 ### Bench images
 
@@ -383,5 +406,9 @@ returns to software forwarding.
 8. Wi-Fi client on 5 GHz, then 2.4 GHz: compare throughput and CPU with `wifi` 0
    and 1. With 1, `wifi_tx` grows, `wifi_bad` stays 0, `bindings` names the AP.
    Then `revoke-test.sh <client> 100 <AP netdev>`, and roam between the bands.
+   First with `wifi_up` 0, then with 1: during an upload `bindings` shows
+   from-wifi-probing, then from-wifi, and `wifi_up_tx` grows. Capture on the WAN
+   side: no VLAN tag, correct checksums, segments within the MTU. A
+   `wifi_up_repeat` near `wifi_up_tx` means the PPE loses frames.
 9. Unload and reload the module under load. Then 24 h mixed traffic.
    `quarantined` must stay 0. Any "PPE disabled until reboot" is a stop.

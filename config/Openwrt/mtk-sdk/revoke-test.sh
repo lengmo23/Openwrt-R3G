@@ -6,7 +6,8 @@
 # Bytes sent by the CPU (tx_bytes) are compared with bytes that left the switch
 # port (TxBytes). The difference was forwarded by the PPE.
 # On Wi-Fi every frame passes the CPU, so there "hw packets" are the frames the
-# PPE translated and the module handed to the AP, and the CPU column stays 0.
+# PPE translated for the AP plus those the CPU gave the PPE for upload, and the
+# CPU column stays 0.
 ip=$1; rounds=${2:-5}; dev=${3:-lan1}
 d=${R3G_DIR:-/sys/kernel/debug/r3g_hnat}
 [ -n "$ip" ] && [ -r "$d/status" ] || { echo "usage: $0 <client IPv4> [rounds] [port], mtkhnat loaded"; exit 2; }
@@ -14,7 +15,7 @@ d=${R3G_DIR:-/sys/kernel/debug/r3g_hnat}
 # cpu bytes, port bytes, cpu packets, port unicast packets
 snap() {
 	if [ -e "/sys/class/net/$dev/phy80211" ]; then
-		echo 0 $(cat "/sys/class/net/$dev/statistics/tx_bytes") 0 $(stat wifi_tx)
+		echo 0 $(cat "/sys/class/net/$dev/statistics/tx_bytes") 0 $(($(stat wifi_tx) + $(stat wifi_up_tx)))
 		return
 	fi
 	ethtool -S "$dev" | awk '$1=="tx_bytes:"{a=$2} $1=="TxBytes:"{b=$2}

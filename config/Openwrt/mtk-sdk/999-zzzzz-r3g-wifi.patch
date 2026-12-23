@@ -1,8 +1,18 @@
-R3G: hand frames the PPE translated for the CPU to the vendor HNAT module.
+R3G: exchange Wi-Fi frames between the CPU and the vendor owned PPE.
 
 --- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
 +++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
-@@ -2374,6 +2374,10 @@
+@@ -1474,6 +1474,9 @@
+ 	WRITE_ONCE(desc->txd3, data);
+ 
+ 	data = (mac->id + 1) << TX_DMA_FPORT_SHIFT; /* forward port */
++	/* The vendor HNAT module sends this frame through the PPE. */
++	if (info->first && info->vlan && info->vlan_tci == R3G_PPE_TCI && eth->r3g_vendor_ppe)
++		data = 4 << TX_DMA_FPORT_SHIFT;
+ 	if (info->first) {
+ 		if (info->gso)
+ 			data |= TX_DMA_TSO;
+@@ -2374,6 +2377,10 @@
  atomic_t r3g_rx_epoch = ATOMIC_INIT(2);
  EXPORT_SYMBOL_GPL(r3g_rx_epoch);
  
@@ -13,7 +23,7 @@ R3G: hand frames the PPE translated for the CPU to the vendor HNAT module.
  static int mtk_poll_rx(struct napi_struct *napi, int budget,
  		       struct mtk_eth *eth)
  {
-@@ -2536,6 +2540,19 @@
+@@ -2536,6 +2543,19 @@
  			rxdcsum = &trxd.rxd4;
  		}
  
@@ -33,3 +43,17 @@ R3G: hand frames the PPE translated for the CPU to the vendor HNAT module.
  		if (*rxdcsum & eth->soc->rx.dma_l4_valid)
  			skb->ip_summed = CHECKSUM_UNNECESSARY;
  		else
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -390,6 +390,11 @@
+ #define RX_DMA_L4_VALID_PDMA	BIT(30)		/* when PDMA is used */
+ #define RX_DMA_SPECIAL_TAG	BIT(22)
+ 
++/* Mark of frames the CPU feeds to the PPE. Port bits 0 to 2 are zero: if one
++ * comes back untranslated, it belongs to no DSA user port.
++ */
++#define R3G_PPE_TCI		0x1008
++
+ /* PDMA descriptor rxd5 */
+ #define MTK_RXD5_FOE_ENTRY	GENMASK(14, 0)
+ #define MTK_RXD5_PPE_CPU_REASON	GENMASK(22, 18)

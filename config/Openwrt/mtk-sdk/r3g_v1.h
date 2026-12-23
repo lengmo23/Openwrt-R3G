@@ -12,13 +12,15 @@ struct r3g_flow {
 	u8 port, udp, dscp;
 };
 
-enum r3g_hold { R3G_HOLD_INIT = 1, R3G_HOLD_LINK = 2, R3G_HOLD_RESET = 4 };
+enum r3g_hold { R3G_HOLD_INIT = 1, R3G_HOLD_LINK = 2, R3G_HOLD_RESET = 4,
+		R3G_HOLD_SOFT = 8 /* a soft slot survived, wired input stays off */ };
 
 struct r3g_ppe {
 	struct foe_entry *table;
 	u32 count;
 	u32 hold;	/* any bit set: GMAC1 must not feed the PPE */
 	int quarantined;	/* one way until a board reset */
+	const unsigned long *soft;	/* the CPU checks every frame of these slots */
 };
 
 /* Superset of the slots both the native driver and the SDK reserve. */
@@ -33,6 +35,20 @@ static int v1_usable(u32 i, u32 count)
 	default:
 		return 1;
 	}
+}
+
+/* First of the two ways the PPE searches for an IPv4 five-tuple (hash mode 1).
+ * Same as native mtk_ppe_hash_entry(), and v1_test.c has slots read on an R3G.
+ */
+static u32 r3g_hash(u32 sip, u32 dip, u16 sport, u16 dport, u32 count)
+{
+	u32 ports = (u32)sport << 16 | dport;
+	u32 h = (ports & dip) | (~ports & sip);
+
+	h = h >> 24 | h << 8;
+	h ^= ports ^ dip ^ sip;
+	h ^= h >> 16;
+	return h << 1 & (count - 1);
 }
 
 static void r3g_fill(struct foe_entry *e, const struct r3g_flow *f, u32 stamp)
@@ -151,8 +167,45 @@ static int r3g_idle(void)
 	return -ETIMEDOUT;
 }
 
+/* Has this TCP segment been sent before? Then the software path takes it, so a
+ * PPE that loses frames slows a connection down but cannot stall it.
+ */
+static bool r3g_repeat(u32 *next, u32 *acked, u32 seq, u32 ack, u32 len)
+{
+	bool again = len ? (int)(seq - *next) < 0 : ack == *acked;
+
+	if (!again) {
+		*next = seq + len;
+		*acked = ack;
+	}
+	return again;
+}
+
+/* Write an entry the hardware did not learn itself. Input is off and the engine
+ * idle meanwhile, so it cannot be learning another flow into the same slot.
+ */
+static int r3g_place(struct r3g_ppe *p, u32 slot, const struct foe_entry *e)
+{
+	struct foe_entry *foe = &p->table[slot];
+	int err;
+
+	r3g_feed(p, 0);
+	err = r3g_idle();
+	if (!err) {
+		memcpy((u32 *)foe + 1, (const u32 *)e + 1, sizeof(*e) - sizeof(u32));
+		wmb();
+		WRITE_ONCE(foe->info_blk1, e->info_blk1);
+		wmb();
+		r3g_pulse();
+	}
+	r3g_feed(p, 1);
+	return err;
+}
+
 /* Returns 0 once no victim can forward. Any doubt leaves GMAC1 on PDMA for
  * good: all traffic then takes the software path and its firewall.
+ * Frames the CPU queued earlier can still refresh a soft slot meanwhile. The CPU
+ * sends no more, and wired input stays off until the caller erased it again.
  */
 static int r3g_erase(struct r3g_ppe *p, const unsigned long *victims)
 {
@@ -181,8 +234,11 @@ static int r3g_erase(struct r3g_ppe *p, const unsigned long *victims)
 		if (!test_bit(i, victims))
 			continue;
 		e.info_blk1 = READ_ONCE(p->table[i].info_blk1);
-		if (e.bfib1.state == BIND)
+		if (e.bfib1.state != BIND)
+			continue;
+		if (!p->soft || !test_bit(i, p->soft))
 			goto quarantine;
+		p->hold |= R3G_HOLD_SOFT;
 	}
 	r3g_wr(R3G_PPE + PPE_TB_CFG, tb);
 	r3g_feed(p, 1);
