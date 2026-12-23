@@ -1,0 +1,295 @@
+--- a/hnat.c
++++ b/hnat.c
+@@ -199,10 +199,6 @@
+ 
+ 	if (ppe_id == 0)
+ 		port = NR_PPE0_PORT;
+-	else if (ppe_id == 1)
+-		port = NR_PPE1_PORT;
+-	else if (ppe_id == 2)
+-		port = NR_PPE2_PORT;
+ 	else
+ 		return -EINVAL;
+ 
+@@ -260,9 +256,6 @@
+ 	val = readl(reg) & GDM_ALL_FRC_MASK;
+ 	switch (val) {
+ 	case BITS_GDM_ALL_FRC_P_PPE:
+-	case BITS_GDM_ALL_FRC_P_PPE1:
+-	case BITS_GDM_ALL_FRC_P_PPE2:
+-	case BITS_GDM_ALL_FRC_P_TDMA:
+ 		cr_set_field(reg, GDM_ALL_FRC_MASK,
+ 			     BITS_GDM_ALL_FRC_P_CPU_PDMA);
+ 		break;
+@@ -668,11 +661,6 @@
+ 				    entry->ipv4_mape.winfo.wcid != wcid ||
+ 				    entry->ipv4_mape.iblk2.dp != port)
+ 					continue;
+-			} else if (IS_IPV6_HNAPT(entry) || IS_IPV6_HNAT(entry)) {
+-				if (entry->ipv6_hnapt.winfo.bssid != bssid ||
+-				    entry->ipv6_hnapt.winfo.wcid != wcid ||
+-				    entry->ipv6_hnapt.iblk2.dp != port)
+-					continue;
+ 			} else {
+ 				if (entry->ipv6_5t_route.winfo.bssid != bssid ||
+ 				    entry->ipv6_5t_route.winfo.wcid != wcid ||
+@@ -1393,20 +1381,6 @@
+ 		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, SP_CMP_EN, 1);
+ 	}
+ 
+-	if (hnat_priv->data->version == MTK_HNAT_V3) {
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_SB_FIFO_DBG,
+-			     SB_MED_FULL_DRP_EN, 1);
+-		cr_set_bits(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG,
+-			    NEW_IPV4_ID_INC_EN | TSID_EN);
+-		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG,
+-			    IS_SP_TAG_EN, 1);
+-		if (ppe_id == 0)
+-			cr_set_field(hnat_priv->fe_base + MTK_FE_INT_ENABLE2,
+-				     MTK_FE_INT2_PPE0_FLOW_CHK, 1);
+-		else if (ppe_id == 1)
+-			cr_set_field(hnat_priv->fe_base + MTK_FE_INT_ENABLE2,
+-				     MTK_FE_INT2_PPE1_FLOW_CHK, 1);
+-	}
+ 
+ 	/*enable ppe mib counter*/
+ 	if (hnat_priv->data->per_flow_accounting) {
+@@ -1779,6 +1753,10 @@
+ 	struct extdev_entry *ext_entry;
+ 	const struct of_device_id *match;
+ 
++	/* MT7621 has one V1.1 engine. Do not probe a different layout. */
++	static_assert(MAX_PPE_NUM == 1 && sizeof(struct foe_entry) == 80);
++	if (!of_machine_is_compatible("xiaomi,mi-router-3g"))
++		return -ENODEV;
+ 	hnat_priv = devm_kzalloc(&pdev->dev, sizeof(struct mtk_hnat), GFP_KERNEL);
+ 	if (!hnat_priv) {
+ 		err = -ENOMEM;
+@@ -1800,7 +1778,9 @@
+ 	}
+ 
+ 	hnat_priv->data = (struct mtk_hnat_data *)match->data;
+-
++	if (hnat_priv->data->version != MTK_HNAT_V1_1 ||
++	    hnat_priv->data->whnat || hnat_priv->data->mcast)
++		return -ENODEV;
+ 	hnat_priv->dev = &pdev->dev;
+ 	np = hnat_priv->dev->of_node;
+ 
+@@ -1824,6 +1804,18 @@
+ 		err = -EPROBE_DEFER;
+ 		goto err_out2;
+ 	}
++	/* Reject even an uninitialized native owner. A nonzero offload
++	 * version causes the stock driver to manage PPE during open/reset.
++	 */
++	if (hnat_priv->eth->soc->offload_version || hnat_priv->eth->ppe[0]) {
++		put_device(&eth_pdev->dev);
++		return -EBUSY;
++	}
++	if (!device_link_add(&pdev->dev, &eth_pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
++		put_device(&eth_pdev->dev);
++		return -ENODEV;
++	}
++	put_device(&eth_pdev->dev);
+ 
+ 	err = of_property_read_string(np, "mtketh-wan", &name);
+ 	if (err < 0)
+@@ -1876,11 +1868,9 @@
+ 
+ 	err = of_property_read_u32_index(np, "mtketh-ppe-num", 0, &val);
+ 
+-	if (err < 0)
+-		hnat_priv->ppe_num = 1;
+-	else
+-		hnat_priv->ppe_num = val;
+-
++	if (of_property_present(np, "mtketh-ppe-num") && (err || val != 1))
++		return -EINVAL;
++	hnat_priv->ppe_num = 1;
+ 	dev_info(&pdev->dev, "ppe num = %d\n", hnat_priv->ppe_num);
+ 
+ 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+@@ -2020,9 +2010,9 @@
+ 		ext_if_del(ext_entry);
+ 		kfree(ext_entry);
+ 	}
++	mtk_set_ppe_pse_port_state(0, false);
+ err_out2:
+-	for (i = 0; i < MAX_PPE_NUM; i++)
+-		mtk_set_ppe_pse_port_state(i, false);
++	/* Early failures have no mapped FE or PPE ownership. */
+ 	return err;
+ }
+ 
+--- a/hnat.h
++++ b/hnat.h
+@@ -1402,7 +1402,7 @@
+ #define IS_PPPQ_MODE (qos_toggle == 2)		/* Per Port Per Queue */
+ #define IS_HQOS_DL_MODE (IS_HQOS_MODE && qos_dl_toggle)
+ #define IS_HQOS_UL_MODE (IS_HQOS_MODE && qos_ul_toggle)
+-#define HNAT_QDMA_NUM_QUEUES		(hnat_priv->eth->soc->num_tx_queues)
++#define HNAT_QDMA_NUM_QUEUES MTK_QDMA_NUM_QUEUES
+ #define HNAT_QDMA_QUEUE_MASK		(HNAT_QDMA_NUM_QUEUES - 1)
+ #define PPPQ_DSA_QUEUE_NUM		READ_ONCE(hnat_priv->eth->dsa_queue_count)
+ #define MAX_PPPQ_QUEUE_NUM		(MTK_MAX_DEVS + 2 * PPPQ_DSA_QUEUE_NUM)
+@@ -1442,9 +1442,7 @@
+ #define IS_DSA_1G_LAN(dev) (!strncmp(dev->name, "lan", 3) &&		       \
+ 			    strcmp(dev->name, "lan5"))
+ #define IS_DSA_WAN(dev) (!strncmp(dev->name, "wan", 3))
+-#define IS_DSA_TAG_PROTO_8021Q(dp)				        \
+-	((dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_8021Q ||		\
+-	 (dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MXL862_8021Q)
++#define IS_DSA_TAG_PROTO_8021Q(dp) ((dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_8021Q)
+ #define IS_DSA_TAG_PROTO_MTK(dp)				        \
+ 	((dp)->cpu_dp->tag_ops->proto == DSA_TAG_PROTO_MTK)
+ #define NONE_DSA_PORT 0xff
+--- a/hnat_api.c
++++ b/hnat_api.c
+@@ -37,8 +37,9 @@
+ #endif
+ 		opt->qid = entry->ipv4_hnapt.iblk2.qid;
+ 		opt->dscp = entry->ipv4_hnapt.iblk2.dscp;
+-		opt->fdr_en = entry->ipv4_hnapt.iblk2.winfoi;
+-		opt->rxid = entry->ipv4_hnapt.iblk2.rxid;
++		/* V1.1 has no wireless DMA metadata in its wired IB2. */
++		opt->fdr_en = 0;
++		opt->rxid = 0;
+ 		opt->fp = entry->ipv4_hnapt.iblk2.dp;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		opt->tid = entry->ipv4_hnapt.winfo_pao.tid;
+@@ -53,8 +54,9 @@
+ #endif
+ 		opt->qid = entry->ipv6_5t_route.iblk2.qid;
+ 		opt->dscp = entry->ipv6_5t_route.iblk2.dscp;
+-		opt->fdr_en = entry->ipv6_5t_route.iblk2.winfoi;
+-		opt->rxid = entry->ipv6_5t_route.iblk2.rxid;
++		/* V1.1 has no wireless DMA metadata in its wired IB2. */
++		opt->fdr_en = 0;
++		opt->rxid = 0;
+ 		opt->fp = entry->ipv6_5t_route.iblk2.dp;
+ #if defined(CONFIG_MEDIATEK_NETSYS_V3)
+ 		opt->tid = entry->ipv6_5t_route.winfo_pao.tid;
+--- a/hnat_mcast.c
++++ b/hnat_mcast.c
+@@ -138,15 +138,9 @@
+ static void hnat_mcast_foe_mc_enable(struct foe_entry *entry, bool *clr_cache, bool to_npu)
+ {
+ 	if (IS_IPV4_GRP(entry)) {
+-		entry->ipv4_hnapt.tport_id = 0;
+-		if (to_npu)
+-			entry->ipv4_hnapt.tops_entry = HNAT_NPU_ENTRY_MC;
+ 		entry->ipv4_hnapt.iblk2.mcast = 1;
+ 		entry->ipv4_hnapt.iblk2.dp = 0;
+ 	} else if (IS_IPV6_GRP(entry)) {
+-		entry->ipv6_5t_route.tport_id = 0;
+-		if (to_npu)
+-			entry->ipv6_5t_route.tops_entry = HNAT_NPU_ENTRY_MC;
+ 		entry->ipv6_5t_route.iblk2.mcast = 1;
+ 		entry->ipv6_5t_route.iblk2.dp = 0;
+ 	}
+@@ -177,12 +171,6 @@
+ 	case MCAST_TO_GDMA2:
+ 		dp = NR_GMAC2_PORT;
+ 		break;
+-	case MCAST_TO_GDMA3:
+-		dp = NR_GMAC3_PORT;
+-		break;
+-	case MCAST_TO_TDMA:
+-		dp = NR_TDMA_PORT;
+-		break;
+ 	default:
+ 		if (debug_level >= 5)
+ 			pr_info("Invalid pse_bmp=%x\n", pse_bmp);
+@@ -192,19 +180,9 @@
+ 	if (IS_IPV4_GRP(foe)) {
+ 		foe->ipv4_hnapt.iblk2.dp = dp;
+ 		foe->ipv4_hnapt.iblk2.mcast = 0;
+-		foe->ipv4_hnapt.tport_id = 0;
+-		if (dp == NR_TDMA_PORT)
+-			foe->ipv4_hnapt.tops_entry = 30;
+-		else
+-			foe->ipv4_hnapt.tops_entry = 0;
+ 	} else if (IS_IPV6_GRP(foe)) {
+ 		foe->ipv6_5t_route.iblk2.dp = dp;
+ 		foe->ipv6_5t_route.iblk2.mcast = 0;
+-		foe->ipv6_5t_route.tport_id = 0;
+-		if (dp == NR_TDMA_PORT)
+-			foe->ipv6_5t_route.tops_entry = 30;
+-		else
+-			foe->ipv6_5t_route.tops_entry = 0;
+ 	}
+ 
+ 	foe->bfib1.vpm = 0;
+--- a/hnat_debugfs.c
++++ b/hnat_debugfs.c
+@@ -27,7 +27,6 @@
+ #include "hnat_api.h"
+ #include "nf_hnat_mtk.h"
+ #include "../mtk_eth_soc.h"
+-#include "../mtk_eth_dbg.h"
+ 
+ int dbg_entry_state = BIND;
+ typedef int (*debugfs_write_func)(int par1);
+@@ -4193,7 +4192,7 @@
+ 	int ret = 0;
+ 	struct dentry *root;
+ 	long i;
+-	char name[16], name_symlink[48];
++	char name[16];
+ 
+ 	root = debugfs_create_dir("hnat", NULL);
+ 	if (!root) {
+@@ -4270,36 +4269,7 @@
+ 	/* init manual_api debugfs node */
+ 	hnat_api_init_debugfs(root);
+ 
+-	for (i = 0; i < hnat_priv->data->num_of_sch; i++) {
+-		ret = snprintf(name, sizeof(name), "qdma_sch%ld", i);
+-		if (ret != strlen(name)) {
+-			ret = -ENOMEM;
+-			goto err1;
+-		}
+-		ret = snprintf(name_symlink, sizeof(name_symlink),
+-			       "/sys/kernel/debug/mtketh/qdma_sch%ld", i);
+-		if (ret != strlen(name_symlink)) {
+-			ret = -ENOMEM;
+-			goto err1;
+-		}
+-		debugfs_create_symlink(name, root, name_symlink);
+-	}
+-
+-	for (i = 0; i < HNAT_QDMA_NUM_QUEUES; i++) {
+-		ret = snprintf(name, sizeof(name), "qdma_txq%ld", i);
+-		if (ret != strlen(name)) {
+-			ret = -ENOMEM;
+-			goto err1;
+-		}
+-		ret = snprintf(name_symlink, sizeof(name_symlink),
+-			       "/sys/kernel/debug/mtketh/qdma_txq%ld", i);
+-		if (ret != strlen(name_symlink)) {
+-			ret = -ENOMEM;
+-			goto err1;
+-		}
+-		debugfs_create_symlink(name, root, name_symlink);
+-	}
+-
++	/* Stock Ethernet has no vendor mtketh QDMA debugfs targets. */
+ 	return 0;
+ 
+ err1:
+--- a/hnat_nf_hook.c
++++ b/hnat_nf_hook.c
+@@ -35,7 +35,12 @@
+ #include "hnat.h"
+ 
+ #include "../mtk_eth_soc.h"
++/* Keep the reset case mandatory. Expose the other compiler errors
++ * even on a tree that lacks the vendor notifier declaration.
++ */
++#if __has_include("../mtk_eth_reset.h")
+ #include "../mtk_eth_reset.h"
++#endif
+ 
+ #define do_ge2ext_fast(dev, skb)                                               \
+ 	((IS_LAN_GRP(dev) || IS_WAN(dev) || IS_PPD(dev)) && \

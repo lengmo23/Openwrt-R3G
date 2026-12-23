@@ -98,3 +98,21 @@ MTK_FE_RESET_NAT_DONE event for hnat_warm_init. Native mtk_pending_work
 does not provide it. Never fabricate the event or enable both owners.
 The adapter has no packet hooks or reset notifier and does not link to
 the vendor module. Passing its tests does not establish working HNAT.
+
+## MT7621-only SDK changes after run 51346031948
+
+The adapter built as MIPS32r2. The six vendor translation units emitted
+28 errors. Apply mt7621-v1.patch only to the pinned temporary SDK copy.
+Keep the V1.1 wired IB2 format and single PPE. V1 has a three-bit packet
+type, so IPv6 HNAPT/HNAT types 10/11 cannot occur. The V1.1 data has no
+wireless DMA or multicast offload. Do not use V3 NPU destinations, extra
+PPE ports, or V3 flow-check interrupts. Use the native queue count and
+retain MTK DSA tagging. Vendor QDMA debugfs links are unavailable.
+
+A stock Ethernet owner must reject SDK probe before any FE writes, even
+during initialization. Early failure must not touch unmapped registers.
+This guard does not establish a runtime handoff. The reset event case is
+still mandatory. Conditional header inclusion lets the compiler report
+missing event and path interfaces together without inventing an event ID.
+Never install the experimental objects. Real integration still needs
+a synchronized reset contract and packet path conversion.

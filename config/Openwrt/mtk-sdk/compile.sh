@@ -24,6 +24,7 @@ for f in Makefile hnat{,_nf_hook,_debugfs,_mcast,_stag,_api}.c {hnat,hnat_mcast,
     curl -fsSL --retry 3 "$base/$f" -o "$eth/mtk_hnat/$f"
     sha256sum "$eth/mtk_hnat/$f"
 done
+patch --batch --forward --fuzz=0 -d "$eth/mtk_hnat" -p1 < "$src/mt7621-v1.patch"
 # External Kbuild only. No change to the kernel config, module installation or images.
 "${build[@]}" -k -j2 M="$eth/mtk_hnat" CONFIG_NET_MEDIATEK_HNAT=m modules
 file "$eth/mtk_hnat/mtkhnat.ko"
