@@ -25,6 +25,13 @@ grep -Fx 'PKG_VERSION:=1.13.21' feeds/packages/net/sing-box/Makefile
 # Preserve user configuration; do not ship a shared password/open wireless or delete AdGuard Home.
 install -m755 "$here/legacy-default-settings.sh" package/extra/default-settings/files/zzz-default-settings
 
+# The selected 5.15.162 kernel's nft_parse_register_load has three arguments.
+# Keep the upstream range/flags fixes, adapting only the two API calls.
+fc_patch=feeds/smpackage/fullconenat-nft/patches/011-honour-port-range-and-flags.patch
+test "$(grep -Fc 'nft_parse_register_load(ctx, tb[' "$fc_patch")" -eq 2
+sed -i 's/nft_parse_register_load(ctx, tb\[/nft_parse_register_load(tb[/g' "$fc_patch"
+test "$(grep -Fc 'nft_parse_register_load(tb[' "$fc_patch")" -eq 2
+
 # Discard indexes made before the overrides so dependency metadata is fresh.
 rm -rf feeds/packages.tmp feeds/smpackage.tmp
 ./scripts/feeds update -i -a
