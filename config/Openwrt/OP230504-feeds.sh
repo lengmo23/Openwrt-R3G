@@ -1,0 +1,25 @@
+#!/bin/bash
+# Prepare package overrides before regenerating feed indexes.
+set -euo pipefail
+
+go_ref=f6dc3b9748b0ed1ed38933f913e1516e187868d2
+rm -rf feeds/packages/lang/golang
+git init -q feeds/packages/lang/golang
+git -C feeds/packages/lang/golang remote add origin https://github.com/sbwml/packages_lang_golang.git
+git -C feeds/packages/lang/golang fetch --depth=1 origin "$go_ref"
+git -C feeds/packages/lang/golang checkout --detach FETCH_HEAD
+test "$(git -C feeds/packages/lang/golang rev-parse HEAD)" = "$go_ref"
+
+for pkg in xray-core adguardhome; do
+    test -f "feeds/smpackage/$pkg/Makefile"
+    rm -rf "feeds/packages/net/$pkg"
+    cp -a "feeds/smpackage/$pkg" "feeds/packages/net/$pkg"
+done
+
+# Discard indexes made before the overrides so dependency metadata is fresh.
+rm -rf feeds/packages.tmp feeds/smpackage.tmp
+./scripts/feeds update -i -a
+./scripts/feeds install -a
+
+grep -E '^GO_VERSION_(MAJOR_MINOR|PATCH)' feeds/packages/lang/golang/golang/Makefile
+grep -E '^PKG_VERSION' feeds/packages/net/{xray-core,adguardhome}/Makefile
