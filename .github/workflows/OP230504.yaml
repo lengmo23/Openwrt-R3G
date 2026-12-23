@@ -1,46 +1,46 @@
-#
-# Copyright (c) 2019-2020 P3TERX <https://p3terx.com>
-#
-# This is free software, licensed under the MIT License.
-# See /LICENSE for more information.
-#
-# https://github.com/P3TERX/Actions-OpenWrt
-# Description: Build OpenWrt using GitHub Actions
-#
-
+# Diagnostic build for the OpenWrt R3G 23.05.4 configuration.
+# Original Actions-OpenWrt workflow: P3TERX (MIT).
 name: Openwrt-230504 R3G
 
-
 on:
-  repository_dispatch:
   workflow_dispatch:
-   #schedule:
-    # - cron: 0 17 * * *
-  # watch:
-  #   types: started
+  repository_dispatch:
+  push:
+    branches:
+      - fix/op230504-build
 
+permissions:
+  contents: read
+
+concurrency:
+  group: op230504-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   REPO_URL: https://github.com/lengmo23/openwrt
-  REPO_BRANCH: 230504-r3g
+  REPO_REF: cd77cb1da74c763a981b2c8f993ad4c8763e4129
+  SMALL_PACKAGE_REF: 2d75cb64aafb9ccd9ceba424d9aea3021255af83
   FEEDS_CONF: feeds.conf.default
   CONFIG_FILE: config/Openwrt/OP230504.config
   DIY_P1_SH: config/Openwrt/diy-part1.sh
-  DIY_P2_SH: config/Openwrt/diy-part2.sh
-  UPLOAD_BIN_DIR: false
-  UPLOAD_FIRMWARE: true
-  UPLOAD_COWTRANSFER: false
-  UPLOAD_WETRANSFER: false
-  UPLOAD_RELEASE: true
   TZ: Asia/Shanghai
 
 jobs:
   build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
 
     steps:
     - name: Checkout
-      uses: actions/checkout@main
+      uses: actions/checkout@v6
+      with:
+        persist-credentials: false
+
+    - name: Prepare diagnostic logs
+      run: mkdir -p "$GITHUB_WORKSPACE/build-logs"
 
     - name: Initialization environment
       env:
@@ -55,145 +55,87 @@ jobs:
         sudo mkdir -p /workdir
         sudo chown $USER:$GROUPS /workdir
 
-    - name: Clone source code
+    - name: Clone pinned source code
       working-directory: /workdir
       run: |
-        df -hT $PWD
-        git clone $REPO_URL -b $REPO_BRANCH openwrt
-        ln -sf /workdir/openwrt $GITHUB_WORKSPACE/openwrt
+        df -hT "$PWD"
+        git init openwrt
+        git -C openwrt remote add origin "$REPO_URL"
+        git -C openwrt fetch --depth=1 origin "$REPO_REF"
+        git -C openwrt checkout --detach FETCH_HEAD
+        test "$(git -C openwrt rev-parse HEAD)" = "$REPO_REF"
+        ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
-    - name: Load custom feeds
+    - name: Load and pin custom feeds
       run: |
-        [ -e $FEEDS_CONF ] && mv $FEEDS_CONF openwrt/feeds.conf.default
-        chmod +x $DIY_P1_SH
+        if [ -e "$FEEDS_CONF" ]; then cp "$FEEDS_CONF" openwrt/feeds.conf.default; fi
         cd openwrt
-        $GITHUB_WORKSPACE/$DIY_P1_SH
+        bash "$GITHUB_WORKSPACE/$DIY_P1_SH"
+        sed -i "s|^src-git smpackage .*|src-git smpackage https://github.com/kenzok8/small-package.git^$SMALL_PACKAGE_REF|" feeds.conf.default
+        grep -Fx "src-git smpackage https://github.com/kenzok8/small-package.git^$SMALL_PACKAGE_REF" feeds.conf.default
+        cp feeds.conf.default "$GITHUB_WORKSPACE/build-logs/feeds.conf.default"
 
     - name: Update feeds
-      run: cd openwrt && ./scripts/feeds update -a
+      run: |
+        cd openwrt
+        ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
+        test "$(git -C feeds/smpackage rev-parse HEAD)" = "$SMALL_PACKAGE_REF"
 
-    - name: Install feeds
-      run: cd openwrt && ./scripts/feeds install -a
+    - name: Override Go and software packages, then install feeds
+      run: |
+        cd openwrt
+        bash "$GITHUB_WORKSPACE/config/Openwrt/OP230504-feeds.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
 
     - name: Load custom configuration
       run: |
-        [ -e files ] && mv files openwrt/files
-        [ -e $CONFIG_FILE ] && mv $CONFIG_FILE openwrt/.config
-        chmod +x $DIY_P2_SH
+        if [ -d files ]; then cp -a files openwrt/files; fi
+        cp "$CONFIG_FILE" openwrt/.config
         cd openwrt
-        $GITHUB_WORKSPACE/$DIY_P2_SH
-
-    - name: SSH connection to Actions
-      uses: P3TERX/ssh2actions@v1.0.0
-      if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh  != 'false') || contains(github.event.action, 'ssh')
-      env:
-        TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+        make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/defconfig.log"
+        grep -Fx 'CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y' .config
+        grep -Fx 'CONFIG_PACKAGE_xray-core=y' .config
+        grep -Fx 'CONFIG_PACKAGE_adguardhome=y' .config
+        cp .config "$GITHUB_WORKSPACE/build-logs/resolved.config"
 
     - name: Download package
-      id: package
       run: |
         cd openwrt
-        make defconfig
-        make download -j8
-        find dl -size -1024c -exec ls -l {} \;
-        find dl -size -1024c -exec rm -f {} \;
+        make download -j8 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/download.log"
+        find dl -type f -size -1024c -exec ls -l {} \;
 
     - name: Compile the firmware
       id: compile
       run: |
         cd openwrt
-        echo -e "$(nproc) thread compile"
-        make -j$(nproc) || make -j1 || make -j1 V=s
-        echo "::set-output name=status::success"
-        grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
-        [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> $GITHUB_ENV
-        echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> $GITHUB_ENV
+        echo "$(nproc) thread compile"
+        if ! make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-parallel.log"; then
+          echo "Parallel build failed; retrying serially with verbose output"
+          make -j1 V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-verbose.log"
+        fi
+        compgen -G "bin/targets/ramips/mt7621/*xiaomi_mi-router-3g*sysupgrade.bin"
+        echo "status=success" >> "$GITHUB_OUTPUT"
 
     - name: Check space usage
-      if: (!cancelled())
+      if: always()
       run: df -hT
 
-    - name: Upload bin directory
-      uses: actions/upload-artifact@main
-      if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
+    - name: Upload diagnostic logs
+      if: always()
+      uses: actions/upload-artifact@v6
       with:
-        name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-        path: openwrt/bin
+        name: OP230504-build-logs-${{ github.run_id }}-${{ github.run_attempt }}
+        path: build-logs/
+        retention-days: 30
+        if-no-files-found: warn
 
-    - name: Organize files
-      id: organize
-      if: env.UPLOAD_FIRMWARE == 'true' && !cancelled()
-      run: |
-        cd openwrt/bin/targets/*/*
-        rm -rf packages
-        rm -rf config.buildinfo
-        rm -rf feeds.buildinfo
-        # rm -rf openwrt-ramips-mt7621-xiaomi_mi-router-3g.manifest
-        rm -rf profiles.json
-        rm -rf sha256sums
-        rm -rf version.buildinfo
-        echo "FIRMWARE=$PWD" >> $GITHUB_ENV
-        echo "::set-output name=status::success"
-
-    - name: Upload firmware directory
-      uses: actions/upload-artifact@main
-      if: steps.organize.outputs.status == 'success' && !cancelled()
+    - name: Upload firmware artifact (no Release)
+      if: success() && steps.compile.outputs.status == 'success'
+      uses: actions/upload-artifact@v6
       with:
-        name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-        path: ${{ env.FIRMWARE }}
-
-    - name: Upload firmware to cowtransfer
-      id: cowtransfer
-      if: steps.organize.outputs.status == 'success' && env.UPLOAD_COWTRANSFER == 'true' && !cancelled()
-      run: |
-        curl -fsSL git.io/file-transfer | sh
-        ./transfer cow --block 2621440 -s -p 64 --no-progress ${FIRMWARE} 2>&1 | tee cowtransfer.log
-        echo "::warning file=cowtransfer.com::$(cat cowtransfer.log | grep https)"
-        echo "::set-output name=url::$(cat cowtransfer.log | grep https | cut -f3 -d" ")"
-
-    - name: Upload firmware to WeTransfer
-      id: wetransfer
-      if: steps.organize.outputs.status == 'success' && env.UPLOAD_WETRANSFER == 'true' && !cancelled()
-      run: |
-        curl -fsSL git.io/file-transfer | sh
-        ./transfer wet -s -p 16 --no-progress ${FIRMWARE} 2>&1 | tee wetransfer.log
-        echo "::warning file=wetransfer.com::$(cat wetransfer.log | grep https)"
-        echo "::set-output name=url::$(cat wetransfer.log | grep https | cut -f3 -d" ")"
-
-    - name: Generate release tag
-      id: tag
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
-      run: |
-        echo "::set-output name=release_tag::$(date +"%Y-%m-%d")"
-        touch release.txt
-        echo "Openwrt 23.05.2 官方源码 R3G 轻度自用包
-              固件说明：https://www.right.com.cn/forum/thread-8345258-1-1.html" >> release.txt
-        [ $UPLOAD_COWTRANSFER = true ] && echo "🔗 [Cowtransfer](${{ steps.cowtransfer.outputs.url }})" >> release.txt
-        [ $UPLOAD_WETRANSFER = true ] && echo "🔗 [WeTransfer](${{ steps.wetransfer.outputs.url }})" >> release.txt
-        echo "::set-output name=status::success"
-
-    - name: Upload firmware to release
-      uses: softprops/action-gh-release@v1
-      if: steps.tag.outputs.status == 'success' && !cancelled()
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      with:
-        tag_name: ${{ steps.tag.outputs.release_tag }}
-        body_path: release.txt
-        files: ${{ env.FIRMWARE }}/*
-
-    - name: Delete workflow runs
-      uses: GitRML/delete-workflow-runs@main
-      with:
-        retain_days: 1
-        keep_minimum_runs: 3
-
-    - name: Remove old Releases
-      uses: dev-drprasad/delete-older-releases@v0.1.0
-      if: env.UPLOAD_RELEASE == 'true' && !cancelled()
-      with:
-        keep_latest: 10
-        delete_tags: true
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        name: OpenWrt_R3G_230504_${{ github.run_id }}
+        path: |
+          openwrt/bin/targets/ramips/mt7621/*.bin
+          openwrt/bin/targets/ramips/mt7621/*.manifest
+          openwrt/bin/targets/ramips/mt7621/sha256sums
+        if-no-files-found: error
+        retention-days: 14
