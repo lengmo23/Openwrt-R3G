@@ -80,6 +80,13 @@ jobs:
             sed -i 's/^PKG_BUILD_DEPENDS:=golang\/host$/PKG_BUILD_DEPENDS:=golang1.27\/host/' "$recipe"
             grep -Fx 'PKG_BUILD_DEPENDS:=golang1.27/host' "$recipe"
           done
+          # Boost 1.90 has no separate boost-system runtime package (header-only).
+          # The pinned trojan-plus recipe compiles but its obsolete APK dependency blocks rootfs assembly.
+          recipe=feeds/smpackage/trojan-plus/Makefile
+          grep -F '+boost +boost-system +boost-program_options' "$recipe"
+          sed -i 's/+boost +boost-system +boost-program_options/+boost +boost-program_options/' "$recipe"
+          grep -F '+boost +boost-program_options' "$recipe"
+          if grep -Fq '+boost-system' "$recipe"; then exit 1; fi
           rm -rf feeds/smpackage.tmp
           ./scripts/feeds update -i smpackage
           # Install the official feed packages first; do not force overrides.
