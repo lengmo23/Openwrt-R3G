@@ -16,6 +16,15 @@ for pkg in xray-core adguardhome; do
     cp -a "feeds/smpackage/$pkg" "feeds/packages/net/$pkg"
 done
 
+# Use the pinned stable sing-box recipe that built successfully on 25.12.7.
+# Preserve the official recipe's Go build options, rather than force-linking the old 1.9.3.
+here="$(cd "$(dirname "$0")" && pwd)"
+rm -rf feeds/packages/net/sing-box
+cp -a "$here/legacy-sing-box" feeds/packages/net/sing-box
+grep -Fx 'PKG_VERSION:=1.13.21' feeds/packages/net/sing-box/Makefile
+# Preserve user configuration; do not ship a shared password/open wireless or delete AdGuard Home.
+install -m755 "$here/legacy-default-settings.sh" package/extra/default-settings/files/zzz-default-settings
+
 # Discard indexes made before the overrides so dependency metadata is fresh.
 rm -rf feeds/packages.tmp feeds/smpackage.tmp
 ./scripts/feeds update -i -a

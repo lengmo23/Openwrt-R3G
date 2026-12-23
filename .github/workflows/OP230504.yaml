@@ -4,7 +4,6 @@ name: Openwrt-230504 R3G
 
 on:
   workflow_dispatch:
-  repository_dispatch:
   push:
     branches:
       - fix/op230504-build
@@ -14,7 +13,7 @@ permissions:
 
 concurrency:
   group: op230504-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 env:
   REPO_URL: https://github.com/lengmo23/openwrt
@@ -108,11 +107,22 @@ jobs:
       run: |
         cd openwrt
         echo "$(nproc) thread compile"
-        if ! make -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-parallel.log"; then
-          echo "Parallel build failed; retrying serially with verbose output"
-          make -j1 V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-verbose.log"
+        make -j"$(nproc)" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-verbose.log"
+        cd bin/targets/ramips/mt7621
+        shopt -s nullglob
+        images=(*xiaomi_mi-router-3g*squashfs-sysupgrade.bin)
+        manifests=(*xiaomi_mi-router-3g.manifest)
+        test "${#images[@]}" -eq 1
+        test "${#manifests[@]}" -eq 1
+        test -s "${images[0]}"
+        for pkg in xray-core adguardhome sing-box mosdns luci-app-passwall luci-app-ssr-plus; do
+          grep -Eq "^${pkg}[[:space:]]" "${manifests[0]}"
+        done
+        if grep -Eq '^(luci-app-UUGameAcc|webd|luci-app-webd)[[:space:]]' "${manifests[0]}"; then
+          echo "::error::Unverified bundled third-party binary must not be published"
+          exit 1
         fi
-        compgen -G "bin/targets/ramips/mt7621/*xiaomi_mi-router-3g*sysupgrade.bin"
+        sha256sum "${images[0]}" | tee "$GITHUB_WORKSPACE/build-logs/sysupgrade.sha256"
         echo "status=success" >> "$GITHUB_OUTPUT"
 
     - name: Check space usage
@@ -128,14 +138,58 @@ jobs:
         retention-days: 30
         if-no-files-found: warn
 
-    - name: Upload firmware artifact (no Release)
+    - name: Upload verified firmware artifact
       if: success() && steps.compile.outputs.status == 'success'
       uses: actions/upload-artifact@v6
       with:
         name: OpenWrt_R3G_230504_${{ github.run_id }}
         path: |
-          openwrt/bin/targets/ramips/mt7621/*.bin
-          openwrt/bin/targets/ramips/mt7621/*.manifest
+          openwrt/bin/targets/ramips/mt7621/*xiaomi_mi-router-3g*.bin
+          openwrt/bin/targets/ramips/mt7621/*xiaomi_mi-router-3g*.manifest
           openwrt/bin/targets/ramips/mt7621/sha256sums
         if-no-files-found: error
         retention-days: 14
+
+  publish-legacy:
+    name: Publish 23.05.4 maintenance Release
+    needs: build
+    if: github.ref == 'refs/heads/fix/op230504-build' && success()
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: OpenWrt_R3G_230504_${{ github.run_id }}
+          path: firmware
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: 2026-12-23-23.05.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd firmware
+          shopt -s nullglob
+          images=(*xiaomi_mi-router-3g*squashfs-sysupgrade.bin)
+          manifests=(*xiaomi_mi-router-3g.manifest)
+          test "${#images[@]}" -eq 1
+          test "${#manifests[@]}" -eq 1
+          test -s "${images[0]}"
+          files=(*xiaomi_mi-router-3g*.bin "${manifests[0]}")
+          sha256sum "${files[@]}" > SHA256SUMS
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release already exists; refusing to overwrite"
+            exit 1
+          fi
+          cat > release-notes.md <<'EOF'
+          OpenWrt 23.05.4 maintenance build for Xiaomi Mi Router 3G (first generation, ramips/mt7621).
+          Build and package manifest verified by GitHub Actions; not hardware-tested.
+          Fixes the Go toolchain and sing-box package build. Keeps firewall4 and existing NAT settings.
+          Removes shared default password/open Wi-Fi initialization and preserves AdGuard Home configuration.
+          UUGameAcc and Webd binaries are omitted because their legacy packaging or integrity/redistribution could not be verified.
+          The 23.05 series is end of life and no longer receives official security updates. Prefer 25.12.7 for new deployments; direct sysupgrade from 23.05 to 25.12 is not officially supported.
+          Check device model and checksum before installation; do not force a mismatched image.
+          Source: repository tag, with pinned OpenWrt and feed commits in the workflow.
+          EOF
+          gh release create "$TAG" "${files[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "OpenWrt R3G 23.05.4 (legacy maintenance)" --notes-file release-notes.md --latest=false
