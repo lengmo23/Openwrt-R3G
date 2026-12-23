@@ -35,10 +35,10 @@ The verified baseline remains available on `migration/openwrt-25.12.7`.
 applies only relevant target diffs in a temporary directory, and dry-runs the
 vendor Ethernet patch without fuzz. It exits nonzero for incompatibility;
 it does not execute downloaded vendor scripts, change the original firmware,
-compile a kernel module or publish a firmware. The experimental workflow is
-intentionally a preflight, and its logs are diagnostic only.
+compile a kernel module or publish a firmware. The original experiment was
+a preflight, and its logs are diagnostic only.
 
-## Next technical gate
+## Remaining integration work
 
 Analyze the NETSYS V1 HNAT dependencies and port the minimal Ethernet/netdevice
 interfaces without importing NETSYS V2/V3 or replacing the DSA stack.
@@ -48,3 +48,30 @@ is not available. Only after the module builds, determine device-tree mapping,
 boot/DSA safety and coexistence with firewall4 Full Cone NAT and mt76.
 The vendor Wi-Fi source, licensing and kernel compatibility are a separate
 gate; do not load old binary modules or publish unverified firmware.
+
+## Direct wired path probe
+
+CI now runs probe.py with gcc and gcc-mipsel-linux-gnu. It checks pinned
+declarations extracted from SDK hnat.h and upstream Linux netdevice.h,
+runs host tests and compiles a standalone little-endian MIPS32r2 object.
+The object is discarded. This checks neither a complete kernel ABI nor a
+working module. The original failed patch replay remains reproducible manually.
+
+SDK patches 999-hnat-03 through 08 introduce the old path API and VLAN,
+bridge, PPPoE, DSA and macvlan support. Linux 6.12 net/dsa/user.c already
+returns the user port and advances to the conduit in dsa_user_fill_forward_path.
+wired.c models only the direct DSA to Ethernet case from 07. A zero result
+must leave the packet in software. Bridge and tagged paths need separate
+handling before ordinary br-lan traffic can be accelerated. No hooks are
+registered. Native PPE remains the sole owner. The SDK reset notifier
+(MTK_FE_RESET_NAT_DONE) and RX skb entry, reason and PPE metadata still
+need a coordinated lifetime across DMA reset and buffer reuse.
+
+[Historical R3G DTS](https://github.com/padavanonly/immortalwrt/blob/edd25462a13ab1fde900869b4d1464601d857dc3/target/linux/ramips/dts/mt7621_xiaomi_mi-router-3g.dts#L98-L117)
+removes switch0 compatibility, uses gsw and maps eth1/eth0 to WAN/LAN.
+That 5.10 swconfig topology cannot supply this board's current DSA mapping.
+Its [eqos script](https://github.com/padavanonly/immortalwrt/blob/edd25462a13ab1fde900869b4d1464601d857dc3/package/emortal/luci-app-eqos-mtk/root/usr/sbin/eqos)
+depends on vendor debugfs QDMA queues, hnat_setting, iptables DSCP and
+IPv6 packet marks. Verify queue semantics and firewall4 mark ownership
+before adding a UI. Keep software and hardware flow offload disabled in
+any future SDK runtime test, and exclude native PPE initialization first.

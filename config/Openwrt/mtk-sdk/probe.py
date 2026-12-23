@@ -1,0 +1,72 @@
+"""Standalone source layout and DSA path tests. No kernel or PPE access."""
+import hashlib
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from preflight import SDK_URL, ETH, KERNEL, download
+
+def source(url, path, digest):
+    if not path.exists():
+        download(url, path)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != digest:
+        raise ValueError(path)
+    return data.decode()
+
+with TemporaryDirectory() as tmp:
+    root = Path(tmp)
+    cache = Path(sys.argv[1]) if len(sys.argv) > 1 else root
+    sdk = source(f"{SDK_URL}/files-6.12/{ETH}mtk_hnat/hnat.h", cache / "hnat.h",
+                 "9639f7e361ebd3c87a3c24fdeb5d6a31abf7726027a4e7c9153f1a36147b7aff")
+    net = source(f"https://raw.githubusercontent.com/gregkh/linux/{KERNEL}/include/linux/netdevice.h",
+                 cache / "netdevice.h", "6c2ec9c41ed4eb97b705d52f573cee987ed9e99374e70b71db4d496a2b174bbf")
+    code = """
+typedef unsigned int u32;
+typedef unsigned short u16, __be16;
+typedef unsigned char u8;
+#define ETH_ALEN 6
+#define __packed __attribute__((packed))
+struct net_device { int dummy; };
+"""
+    code += sdk[sdk.index("#if defined(CONFIG_MEDIATEK_NETSYS_V3)"):sdk.index("struct mib_entry {")]
+    code += net[net.index("enum net_device_path_type {"):net.index("struct net_device_path_ctx {")]
+    code += Path(__file__).with_name("wired.c").read_text()
+    code += """
+_Static_assert(MAX_PPE_NUM == 1 && sizeof(struct foe_entry) == 80, "NETSYS V1");
+#define CHECK(member, offset) _Static_assert(__builtin_offsetof(struct foe_entry, ipv4_hnapt.member) == offset, #member)
+CHECK(sip, 4);
+CHECK(info_blk2, 16);
+CHECK(new_sip, 20);
+CHECK(vlan1, 44);
+CHECK(sp_tag, 46);
+CHECK(smac_lo, 62);
+int main(void) {
+    struct net_device user = {0}, mac = {0};
+    struct net_device_path_stack s = {.num_paths = 2, .path = {
+        {.type = DEV_PATH_DSA, .dev = &user},
+        {.type = DEV_PATH_ETHERNET, .dev = &mac}}};
+    for (int i = -1; i <= 6; i++) {
+        s.path[0].dsa.port = i;
+        if (r3g_wired_port(&s, &mac) != (i >= 1 && i <= 3 ? i : 0))
+            return 1;
+    }
+    s.path[0].dsa.port = 1;
+    if (r3g_wired_port(&s, &user)) return 2;
+    s.num_paths = 3;
+    if (r3g_wired_port(&s, &mac)) return 3;
+    s.num_paths = 2;
+    s.path[0].type = DEV_PATH_BRIDGE;
+    return r3g_wired_port(&s, &mac);
+}
+"""
+    unit = root / "probe.c"
+    unit.write_text(code)
+    flags = ["-std=gnu11", "-Wall", "-Werror", str(unit)]
+    subprocess.run(["gcc", *flags, "-o", root / "test"], check=True)
+    subprocess.run([root / "test"], check=True)
+    print("Host: V1 FOE offsets and direct DSA path cases passed", flush=True)
+    if len(sys.argv) == 1:
+        subprocess.run(["mipsel-linux-gnu-gcc", "-march=mips32r2", "-msoft-float",
+                        *flags, "-c", "-o", root / "probe.o"], check=True)
+        subprocess.run(["file", root / "probe.o"], check=True)
