@@ -1,0 +1,494 @@
+--- a/hnat.c
++++ b/hnat.c
+@@ -28,6 +28,7 @@
+ #include "nf_hnat_mtk.h"
+ #include "hnat.h"
+ #include "hnat_api.h"
++#include "r3g_bind.h"
+ 
+ struct mtk_hnat *hnat_priv;
+ static struct workqueue_struct *_hnat_roam_wq;
+@@ -68,7 +69,7 @@ EXPORT_SYMBOL(mtk_crypto_offloadable);
+ int (*hnat_set_wdma_pse_port_state)(u32 wdma_idx, bool up) = NULL;
+ EXPORT_SYMBOL(hnat_set_wdma_pse_port_state);
+ 
+-static void hnat_sma_build_entry(struct timer_list *t)
++static void __maybe_unused hnat_sma_build_entry(struct timer_list *t)
+ {
+ 	int i;
+ 
+@@ -87,7 +88,7 @@ struct foe_entry *hnat_get_foe_entry(u32 ppe_id, u32 index)
+ }
+ EXPORT_SYMBOL(hnat_get_foe_entry);
+ 
+-static void hnat_reset_timestamp(struct timer_list *t)
++static void __maybe_unused hnat_reset_timestamp(struct timer_list *t)
+ {
+ 	struct foe_entry *entry;
+ 	int hash_index;
+@@ -159,7 +160,7 @@ void exclude_boundary_entry(struct foe_entry *foe_table_cpu)
+ 	}
+ }
+ 
+-static int mtk_get_wdma_tx_port(u32 wdma_idx)
++static int __maybe_unused mtk_get_wdma_tx_port(u32 wdma_idx)
+ {
+ 	if (wdma_idx == 0 || wdma_idx == 1 || wdma_idx == 2)
+ 		return NR_PPE0_PORT;
+@@ -179,7 +180,7 @@ static int mtk_get_wdma_rx_port(u32 wdma_idx)
+ 	return -EINVAL;
+ }
+ 
+-static int mtk_set_wdma_pse_port_state(u32 wdma_idx, bool up)
++static int __maybe_unused mtk_set_wdma_pse_port_state(u32 wdma_idx, bool up)
+ {
+ 	int port;
+ 
+@@ -202,14 +203,16 @@ static int mtk_set_ppe_pse_port_state(u32 ppe_id, bool up)
+ 	else
+ 		return -EINVAL;
+ 
++	/* The MT7621 driver never writes these bits of FE_GLO_CFG. */
++	if (hnat_priv->data->version == MTK_HNAT_V1_1)
++		return 0;
++
+ 	cr_set_field(hnat_priv->fe_base + MTK_FE_GLO_CFG(port),
+ 		     MTK_FE_LINK_DOWN_P(port), !up);
+ 
+ 	return 0;
+ }
+ 
+-static bool r3g_quarantined;
+-
+ void set_gmac_ppe_fwd(int port, int enable)
+ {
+ 	struct mtk_eth *eth = hnat_priv->eth;
+@@ -217,7 +220,7 @@ void set_gmac_ppe_fwd(int port, int enable)
+ 	int gmac_id;
+ 	u32 val;
+ 
+-	if (enable && READ_ONCE(r3g_quarantined))
++	if (enable && r3g_is_quarantined())
+ 		return;
+ 
+ 	switch (port) {
+@@ -636,7 +639,7 @@ void pppoe_br_rule_dump(void)
+ 	spin_unlock_bh(&hnat_priv->pppoe_br_lock);
+ }
+ 
+-static int entry_delete_by_bssid_wcid(u32 wdma_idx, u16 bssid, u16 wcid)
++static int __maybe_unused entry_delete_by_bssid_wcid(u32 wdma_idx, u16 bssid, u16 wcid)
+ {
+ 	struct foe_entry *entry = NULL;
+ 	int index, i;
+@@ -742,7 +745,7 @@ static struct notifier_block hnat_roam_switchdev_nb = {
+ 	.notifier_call = hnat_roam_switchdev_event,
+ };
+ 
+-static int hnat_roaming_enable(void)
++static int __maybe_unused hnat_roaming_enable(void)
+ {
+ 	int ret;
+ 
+@@ -763,7 +766,7 @@ static int hnat_roaming_enable(void)
+ 	return 0;
+ }
+ 
+-static void hnat_roaming_disable(void)
++static void __maybe_unused hnat_roaming_disable(void)
+ {
+ 	if (!_hnat_roam_wq)
+ 		return;
+@@ -821,13 +824,13 @@ static void hnat_flow_entry_teardown_handler(struct work_struct *work)
+ 	schedule_delayed_work(&_hnat_flow_entry_teardown_work, 1 * HZ);
+ }
+ 
+-static void hnat_flow_entry_teardown_enable(void)
++static void __maybe_unused hnat_flow_entry_teardown_enable(void)
+ {
+ 	INIT_DELAYED_WORK(&_hnat_flow_entry_teardown_work, hnat_flow_entry_teardown_handler);
+ 	schedule_delayed_work(&_hnat_flow_entry_teardown_work, 1 * HZ);
+ }
+ 
+-static void hnat_flow_entry_teardown_disable(void)
++static void __maybe_unused hnat_flow_entry_teardown_disable(void)
+ {
+ 	cancel_delayed_work(&_hnat_flow_entry_teardown_work);
+ }
+@@ -1162,6 +1165,16 @@ int __hnat_cache_clr(u32 ppe_id)
+ 	if (ppe_id >= CFG_PPE_NUM)
+ 		return -EINVAL;
+ 
++	/* No CAH_DBG and no line locking on MT7621. This pulse is all that
++	 * its own driver and the native one do. Live entries go through
++	 * r3g_erase(), which stops the input and waits for idle first.
++	 */
++	if (hnat_priv->data->version == MTK_HNAT_V1_1) {
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_X_MODE, 1);
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_CAH_CTRL, CAH_X_MODE, 0);
++		return 0;
++	}
++
+ 	/* disable table learning */
+ 	flow_cfg = readl(hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
+ 	writel(flow_cfg & mask, hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
+@@ -1210,7 +1223,7 @@ int __hnat_cache_clr(u32 ppe_id)
+ 	writel(flow_cfg, hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
+ 	return 0;
+ quarantine:
+-	WRITE_ONCE(r3g_quarantined, true);
++	r3g_quarantine();
+ 	set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
+ 	set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
+ 	return -ETIMEDOUT;
+@@ -1408,8 +1421,19 @@ static int hnat_hw_init(u32 ppe_id)
+ 	hnat_hw_set_dft_cport(ppe_id);
+ 	hnat_hw_set_prot_3t(ppe_id);
+ 
+-	hnat_priv->g_ppdev = dev_get_by_name(&init_net, hnat_priv->ppd);
+-	hnat_priv->g_wandev = dev_get_by_name(&init_net, hnat_priv->wan);
++	/* Bits 0-2 are the broadcast/multicast FOE enables on MT7621, not the
++	 * FIN alert of later engines. Use the values its own driver and the
++	 * native one agree on, and leave keepalive duplicates off.
++	 */
++	if (hnat_priv->data->version == MTK_HNAT_V1_1) {
++		writel(BIT_IPV4_NAT_EN | BIT_IPV4_NAPT_EN | BIT_IPV4_NAT_FRAG_EN |
++		       BIT_IPV4_DSL_EN | BIT_IPV6_6RD_EN |
++		       BIT_IPV6_3T_ROUTE_EN | BIT_IPV6_5T_ROUTE_EN,
++		       hnat_priv->ppe_base[ppe_id] + PPE_FLOW_CFG);
++		writel(0xffffffff, hnat_priv->ppe_base[ppe_id] + PPE_IP_PROT_CHK);
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_GLO_CFG, MCAST_TB_EN, 0);
++		cr_set_field(hnat_priv->ppe_base[ppe_id] + PPE_TB_CFG, KA_CFG, 0);
++	}
+ 
+ 	dev_info(hnat_priv->dev, "PPE%d hwnat start\n", ppe_id);
+ 
+@@ -1544,8 +1568,8 @@ static void hnat_stop(u32 ppe_id)
+ 	/* Never recycle coherent storage while PPE may still own it.
+ 	 * Quarantine until a board reset. This intentionally leaks on timeout.
+ 	 */
+-	if (READ_ONCE(r3g_quarantined) || ppe_busy_wait(ppe_id)) {
+-		WRITE_ONCE(r3g_quarantined, true);
++	if (r3g_is_quarantined() || ppe_busy_wait(ppe_id)) {
++		r3g_quarantine();
+ 		dev_crit(hnat_priv->dev, "PPE busy: retaining DMA tables, reboot required\n");
+ 		return;
+ 	}
+@@ -1631,78 +1655,29 @@ static void hnat_release_netdev(void)
+ 		dev_put(hnat_priv->g_wandev);
+ }
+ 
+-static struct notifier_block nf_hnat_netdevice_nb __read_mostly = {
++static struct notifier_block nf_hnat_netdevice_nb __maybe_unused = {
+ 	.notifier_call = nf_hnat_netdevice_event,
+ };
+ 
+-static struct notifier_block nf_hnat_netevent_nb __read_mostly = {
++static struct notifier_block nf_hnat_netevent_nb __maybe_unused = {
+ 	.notifier_call = nf_hnat_netevent_handler,
+ };
+ 
++/* The vendor hooks need metadata in skb headroom that the native Ethernet
++ * driver does not write. Only the plain IPv4 path is registered.
++ */
+ int hnat_enable_hook(void)
+ {
+-	/* register hook functions used by WHNAT module.
+-	 */
+-	if (hnat_priv->data->whnat) {
+-		ra_sw_nat_hook_rx =
+-			(hnat_priv->data->version == MTK_HNAT_V2 ||
+-			 hnat_priv->data->version == MTK_HNAT_V3) ?
+-			 mtk_sw_nat_hook_rx : NULL;
+-		ra_sw_nat_hook_tx = mtk_sw_nat_hook_tx;
+-		ppe_dev_register_hook = mtk_ppe_dev_register_hook;
+-		ppe_dev_unregister_hook = mtk_ppe_dev_unregister_hook;
+-		ra_sw_nat_clear_bind_entries = foe_clear_all_bind_entries;
+-		hnat_get_wdma_tx_port = mtk_get_wdma_tx_port;
+-		hnat_get_wdma_rx_port = mtk_get_wdma_rx_port;
+-		hnat_set_wdma_pse_port_state = mtk_set_wdma_pse_port_state;
+-	}
+-
+-	if (hnat_register_nf_hooks())
+-		return -1;
+-
+-	ppe_del_entry_by_mac = entry_delete_by_mac;
+-	ppe_del_entry_by_ip = entry_delete_by_ip;
+-	ppe_del_entry_by_bssid_wcid = entry_delete_by_bssid_wcid;
+-	hook_toggle = 1;
++	int err = r3g_bind_start();
+ 
+-	return 0;
++	hook_toggle = !err;
++	return err;
+ }
+ 
+ int hnat_disable_hook(void)
+ {
+-	struct foe_entry *entry;
+-	int i, hash_index;
+-	int cnt;
+-
+-	ra_sw_nat_hook_tx = NULL;
+-	ra_sw_nat_hook_rx = NULL;
+-	ra_sw_nat_clear_bind_entries = NULL;
+-	hnat_unregister_nf_hooks();
+-
+-	for (i = 0; i < CFG_PPE_NUM; i++) {
+-		cr_set_field(hnat_priv->ppe_base[i] + PPE_TB_CFG,
+-			     SMA, SMA_ONLY_FWD_CPU);
+-		cnt = 0;
+-		for (hash_index = 0; hash_index < hnat_priv->foe_etry_num; hash_index++) {
+-			entry = hnat_priv->foe_table_cpu[i] + hash_index;
+-			if (entry->bfib1.state == BIND) {
+-				spin_lock_bh(&hnat_priv->entry_lock);
+-				__entry_delete(entry);
+-				spin_unlock_bh(&hnat_priv->entry_lock);
+-				cnt++;
+-			}
+-		}
+-		/* clear HWNAT cache */
+-		if (cnt > 0)
+-			hnat_cache_clr(i);
+-	}
+-
+-	mod_timer(&hnat_priv->hnat_sma_build_entry_timer, jiffies + 3 * HZ);
+-	ppe_del_entry_by_mac = NULL;
+-	ppe_del_entry_by_ip = NULL;
+-	ppe_del_entry_by_bssid_wcid = NULL;
++	r3g_bind_stop();
+ 	hook_toggle = 0;
+-
+ 	return 0;
+ }
+ 
+@@ -1711,16 +1686,11 @@ int hnat_warm_init(void)
+ 	u32 foe_table_sz, foe_mib_tb_sz, ppe_id = 0;
+ 	int i;
+ 
+-	if (READ_ONCE(r3g_quarantined) || ppe_busy_wait(0)) {
+-		WRITE_ONCE(r3g_quarantined, true);
++	if (r3g_is_quarantined() || ppe_busy_wait(0)) {
++		r3g_quarantine();
+ 		return -ETIMEDOUT;
+ 	}
+ 
+-	unregister_netevent_notifier(&nf_hnat_netevent_nb);
+-	hnat_neigh_update_cleanup();
+-
+-	hnat_mcast_ser_handle();
+-
+ 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
+ 		foe_table_sz =
+ 			hnat_priv->foe_etry_num * sizeof(struct foe_entry);
+@@ -1752,15 +1722,13 @@ int hnat_warm_init(void)
+ 			mtk_set_ppe_pse_port_state(i, false);
+ 	}
+ 
+-	set_gmac_ppe_fwd(NR_GMAC1_PORT, 1);
+-	set_gmac_ppe_fwd(NR_GMAC2_PORT, 1);
+-	set_gmac_ppe_fwd(NR_GMAC3_PORT, 1);
+-	register_netevent_notifier(&nf_hnat_netevent_nb);
+-
++	/* mtk_open() still follows and resets the forward port. The feed is
++	 * restored by r3g_reset_end().
++	 */
+ 	return 0;
+ }
+ 
+-static struct packet_type mtk_pack_type __read_mostly = {
++static struct packet_type mtk_pack_type __maybe_unused = {
+ 	.type   = HQOS_MAGIC_TAG,
+ 	.func   = mtk_hqos_ptype_cb,
+ };
+@@ -1769,35 +1737,49 @@ static struct packet_type mtk_pack_type __read_mostly = {
+  * driver owns PPE, because hnat_probe refuses that configuration.
+  */
+ extern struct blocking_notifier_head r3g_fe_reset_chain;
+-static bool r3g_restart_hooks;
++static bool r3g_reset_ok;
+ 
+-static int r3g_hnat_reset(struct notifier_block *nb, unsigned long ready, void *data)
++/* Same order and delays as mtk_ppe_prepare_reset(), which the Ethernet
++ * driver skips because it has no PPE of its own.
++ */
++static void r3g_prepare_reset(void)
++{
++	void __iomem *base = hnat_priv->ppe_base[0];
++
++	cr_set_field(base + PPE_TB_CFG, KA_CFG, 0);
++	cr_set_field(base + PPE_BIND_LMT_1, NTU_KA, 0);
++	writel(0, base + PPE_KA);
++	usleep_range(10000, 11000);
++	cr_set_bits(base + PPE_BIND_LMT_1, NTU_KA);
++	writel(0xffffffff, base + PPE_KA);
++	cr_set_bits(base + PPE_TB_CFG, TICK_SEL);
++	cr_set_bits(base + PPE_TB_CFG, KA_CFG);
++	usleep_range(10000, 11000);
++	cr_set_field(base + PPE_TB_CFG, SCAN_MODE, 0);
++	usleep_range(10000, 11000);
++}
++
++static int r3g_hnat_reset(struct notifier_block *nb, unsigned long stage, void *data)
+ {
+ 	if (data != hnat_priv->eth)
+ 		return NOTIFY_DONE;
+ 
+-	if (!ready) {
+-		set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
+-		set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
+-		if (hook_toggle) {
+-			r3g_restart_hooks = true;
+-			hnat_disable_hook();
+-		}
+-		del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
+-		synchronize_net();
+-		return NOTIFY_OK;
+-	}
+-
+-	if (hnat_warm_init() || (r3g_restart_hooks && hnat_enable_hook())) {
+-		set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
+-		set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
+-		return NOTIFY_BAD;
+-	}
+-	if (!r3g_restart_hooks) {
+-		set_gmac_ppe_fwd(NR_GMAC1_PORT, false);
+-		set_gmac_ppe_fwd(NR_GMAC2_PORT, false);
++	switch (stage) {
++	case 0:	/* before the FE is touched */
++		r3g_reset_ok = false;
++		r3g_reset_begin();
++		r3g_prepare_reset();
++		break;
++	case 1:	/* registers are back, DMA still stopped */
++		if (hnat_warm_init())
++			return NOTIFY_BAD;
++		r3g_reset_ok = true;
++		break;
++	case 2:	/* DMA restarted */
++		if (r3g_reset_ok)
++			r3g_reset_end();
++		break;
+ 	}
+-	r3g_restart_hooks = false;
+ 	return NOTIFY_OK;
+ }
+ 
+@@ -1873,10 +1855,11 @@ static int hnat_probe(struct platform_device *pdev)
+ 		err = -EPROBE_DEFER;
+ 		goto err_out2;
+ 	}
+-	/* Reject even an uninitialized native owner. A nonzero offload
+-	 * version causes the stock driver to manage PPE during open/reset.
++	/* The Ethernet driver must have ceded the PPE before it was set up. A
++	 * nonzero offload version makes it manage the PPE during open/reset.
+ 	 */
+-	if (hnat_priv->eth->soc->offload_version || hnat_priv->eth->ppe[0]) {
++	if (!hnat_priv->eth->r3g_vendor_ppe ||
++	    hnat_priv->eth->soc->offload_version || hnat_priv->eth->ppe[0]) {
+ 		put_device(&eth_pdev->dev);
+ 		return -EBUSY;
+ 	}
+@@ -1983,9 +1966,9 @@ static int hnat_probe(struct platform_device *pdev)
+ 	spin_lock_init(&hnat_priv->pppoe_br_lock);
+ 	INIT_LIST_HEAD(&hnat_priv->pppoe_br_list);
+ 
+-	err = hnat_init_debugfs(hnat_priv);
+-	if (err)
+-		goto err_out2;
++	/* The vendor debugfs can write arbitrary entries behind the binding
++	 * table, so only the read-only r3g_hnat directory is exposed.
++	 */
+ 
+ 	prop = of_find_property(np, "ext-devices", NULL);
+ 	for (name = of_prop_next_string(prop, NULL); name;
+@@ -2037,37 +2020,9 @@ static int hnat_probe(struct platform_device *pdev)
+ 	if (err)
+ 		goto err_out;
+ 
+-	register_netdevice_notifier(&nf_hnat_netdevice_nb);
+-	register_netevent_notifier(&nf_hnat_netevent_nb);
+-	hnat_neigh_update_init();
+-
+-	if (hnat_priv->data->mcast) {
+-		for (i = 0; i < CFG_PPE_NUM; i++)
+-			hnat_mcast_enable(i);
+-	}
+-
+-	timer_setup(&hnat_priv->hnat_sma_build_entry_timer, hnat_sma_build_entry, 0);
+-	if (hnat_priv->data->version == MTK_HNAT_V1_3) {
+-		timer_setup(&hnat_priv->hnat_reset_timestamp_timer, hnat_reset_timestamp, 0);
+-		hnat_priv->hnat_reset_timestamp_timer.expires = jiffies;
+-		add_timer(&hnat_priv->hnat_reset_timestamp_timer);
+-	}
+-
+-	if (IS_HQOS_MODE && IS_GMAC1_MODE)
+-		dev_add_pack(&mtk_pack_type);
+-
+-	err = hnat_roaming_enable();
+-	if (err)
+-		pr_info("hnat roaming work fail\n");
+-
+-	hnat_flow_entry_teardown_enable();
+-
+ 	INIT_LIST_HEAD(&hnat_priv->xlat.map_list);
+ 	INIT_LIST_HEAD(&hnat_priv->mcast_blist_list);
+ 
+-	hnat_api_init();
+-
+-	r3g_restart_hooks = false;
+ 	err = blocking_notifier_chain_register(&r3g_fe_reset_chain, &r3g_reset_nb);
+ 	if (err)
+ 		hnat_remove(pdev);
+@@ -2077,7 +2032,6 @@ err_out:
+ 	for (i = 0; i < CFG_PPE_NUM; i++)
+ 		hnat_stop(i);
+ err_out1:
+-	hnat_deinit_debugfs(hnat_priv);
+ 	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
+ 		ext_entry = hnat_priv->ext_if[i];
+ 		ext_if_del(ext_entry);
+@@ -2094,31 +2048,15 @@ static void hnat_remove(struct platform_device *pdev)
+ 	int i;
+ 
+ 	blocking_notifier_chain_unregister(&r3g_fe_reset_chain, &r3g_reset_nb);
+-	hnat_api_deinit();
+-	hnat_roaming_disable();
+-	hnat_flow_entry_teardown_disable();
+-	unregister_netdevice_notifier(&nf_hnat_netdevice_nb);
+-	unregister_netevent_notifier(&nf_hnat_netevent_nb);
+-	hnat_neigh_update_cleanup();
+ 	hnat_disable_hook();
+ 
+-	if (hnat_priv->data->mcast)
+-		hnat_mcast_disable();
+-
+ 	for (i = 0; i < CFG_PPE_NUM; i++)
+ 		hnat_stop(i);
+ 
+ 	for (i = 0; i < MAX_PPE_NUM; i++)
+ 		mtk_set_ppe_pse_port_state(i, false);
+ 
+-	hnat_deinit_debugfs(hnat_priv);
+ 	hnat_release_netdev();
+-	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
+-	if (hnat_priv->data->version == MTK_HNAT_V1_3)
+-		del_timer_sync(&hnat_priv->hnat_reset_timestamp_timer);
+-
+-	if (IS_HQOS_MODE && IS_GMAC1_MODE)
+-		dev_remove_pack(&mtk_pack_type);
+ }
+ 
+ static const struct mtk_hnat_data hnat_data_v1 = {
+--- a/hnat_nf_hook.c
++++ b/hnat_nf_hook.c
+@@ -4539,7 +4539,8 @@ static unsigned int mtk_hnat_br_nf_forward(void *priv,
+ 	return NF_ACCEPT;
+ }
+ 
+-static struct nf_hook_ops mtk_hnat_nf_ops[] __read_mostly = {
++/* Not registered on MT7621, see hnat_enable_hook(). */
++static struct nf_hook_ops mtk_hnat_nf_ops[] __maybe_unused = {
+ 	{
+ 		.hook = mtk_hnat_ipv4_nf_pre_routing,
+ 		.pf = NFPROTO_IPV4,

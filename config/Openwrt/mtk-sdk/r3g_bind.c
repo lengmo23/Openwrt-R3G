@@ -1,0 +1,586 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/* Plain IPv4 wired takeover for the vendor HNAT on R3G (MT7621, DSA).
+ *
+ * This is the only packet hook the vendor module registers. It binds a flow
+ * after the packet passed the whole ruleset, and needs no skb headroom. Each
+ * bound slot pins its conntrack, route and neighbour; when any of them, the
+ * ruleset or the topology changes, the slot is erased behind r3g_erase().
+ * Everything not explicitly accepted stays on the software path.
+ */
+#include <linux/debugfs.h>
+#include <linux/if_bridge.h>
+#include <linux/netfilter_bridge.h>
+#include <linux/seq_file.h>
+#include <net/arp.h>
+#include <net/ip.h>
+#include <net/netfilter/nf_conntrack.h>
+#include <net/netfilter/nf_conntrack_core.h>
+#include <net/netfilter/nf_conntrack_extend.h>
+#include <net/netfilter/nf_conntrack_zones.h>
+#include <net/route.h>
+#include <net/xfrm.h>
+
+#include "nf_hnat_mtk.h"
+#include "hnat.h"
+#include "../mtk_eth_soc.h"
+#include "port.h"
+#include "r3g_bind.h"
+
+#define R3G_GDM1	GDMA1_FWD_CFG
+#define R3G_PPE		0xe00
+#define r3g_rd(reg)	readl(hnat_priv->fe_base + (reg))
+#define r3g_wr(reg, v)	writel(v, hnat_priv->fe_base + (reg))
+#define r3g_wait()	udelay(10)
+#include "r3g_v1.h"
+
+static_assert(sizeof(struct foe_entry) == 80);
+#define R3G_MAX_BIND	1024
+
+extern atomic_t r3g_rx_users;
+extern atomic_t r3g_rx_epoch;
+extern struct blocking_notifier_head r3g_ruleset_chain;
+
+struct r3g_binding {
+	struct r3g_flow flow;
+	struct nf_conn *ct;
+	struct dst_entry *dst;
+	struct neighbour *neigh;
+	u32 timeout;
+};
+
+/* Lock order: rtnl or nft commit mutex, r3g_lock, ct->lock. */
+static DEFINE_SPINLOCK(r3g_lock);
+static struct r3g_ppe ppe;
+static struct r3g_binding *binds[DEF_ETRY_NUM];
+static DECLARE_BITMAP(bound, DEF_ETRY_NUM);
+static DECLARE_BITMAP(stale, DEF_ETRY_NUM);
+static unsigned int active;
+static struct delayed_work r3g_gc;
+static struct dentry *r3g_dir;
+
+enum { S_SEEN, S_PACKET, S_CT, S_ROUTE, S_PATH, S_SLOT, S_BOUND, S_AGED,
+       S_REVOKED, S_FLUSH, S_MAX };
+static const char * const stat_name[S_MAX] = {
+	"rate_reached", "skip_packet", "skip_conntrack", "skip_route", "skip_path",
+	"skip_slot", "bound", "aged", "revoked", "flushes" };
+static atomic_t stat[S_MAX];
+#define count(s) atomic_inc(&stat[s])
+
+static int r3g_user_port(const struct net_device *dev)
+{
+	const struct dsa_port *dp;
+
+	if (!dsa_user_dev_check(dev))
+		return -1;
+	dp = dsa_port_from_netdev((struct net_device *)dev);
+	return IS_ERR(dp) ? -1 : dp->index;
+}
+
+/* The L3 ingress device must be the physical port, or its plain bridge. */
+static bool r3g_ingress_ok(struct net_device *in, int port)
+{
+	struct net_device *dev;
+
+	if (!netif_is_bridge_master(in))
+		return r3g_user_port(in) == port;
+	if (br_vlan_enabled(in))
+		return false;
+	for_each_netdev_rcu(&init_net, dev)
+		if (r3g_user_port(dev) == port)
+			return netdev_master_upper_dev_get_rcu(dev) == in;
+	return false;
+}
+
+static int r3g_egress_port(const struct net_device *out, const u8 *dmac)
+{
+	struct net_device_path_stack stack = {};
+
+	if (netif_is_bridge_master(out) && br_vlan_enabled(out))
+		return 0;
+	if (dev_fill_forward_path(out, dmac, &stack))
+		return 0;
+	return r3g_wired_port(&stack, hnat_priv->eth->netdev[0]);
+}
+
+static bool r3g_ct_ok(const struct nf_conn *ct)
+{
+	unsigned long status = READ_ONCE(ct->status);
+
+	if (!(status & IPS_CONFIRMED) || !(status & IPS_ASSURED) ||
+	    (status & (IPS_DYING | IPS_OFFLOAD | IPS_HW_OFFLOAD | IPS_SEQ_ADJUST |
+		       IPS_NAT_CLASH | IPS_FIXED_TIMEOUT)) ||
+	    nf_ct_is_expired(ct) || READ_ONCE(ct->mark))
+		return false;
+	return nf_ct_protonum(ct) != IPPROTO_TCP ||
+	       READ_ONCE(ct->proto.tcp.state) == TCP_CONNTRACK_ESTABLISHED;
+}
+
+static bool r3g_still_valid(const struct r3g_binding *b)
+{
+	u8 ha[ETH_ALEN] __aligned(2);
+
+	if (!r3g_ct_ok(b->ct) || !dst_check(b->dst, 0) ||
+	    !netif_running(b->dst->dev) || !netif_carrier_ok(b->dst->dev) ||
+	    b->neigh->dead || !(READ_ONCE(b->neigh->nud_state) & NUD_VALID))
+		return false;
+	neigh_ha_snapshot((char *)ha, b->neigh, b->dst->dev);
+	return ether_addr_equal(ha, b->flow.dmac) &&
+	       ether_addr_equal(b->dst->dev->dev_addr, b->flow.smac) &&
+	       r3g_egress_port(b->dst->dev, ha) == b->flow.port;
+}
+
+static void r3g_release(u32 slot)
+{
+	struct r3g_binding *b = binds[slot];
+
+	lockdep_assert_held(&r3g_lock);
+	binds[slot] = NULL;
+	__clear_bit(slot, bound);
+	active--;
+	if (nf_ct_protonum(b->ct) == IPPROTO_TCP) {
+		/* Conntrack missed the hardware's segments: relearn the window. */
+		spin_lock(&b->ct->lock);
+		b->ct->proto.tcp.seen[0].td_maxwin = 0;
+		b->ct->proto.tcp.seen[1].td_maxwin = 0;
+		spin_unlock(&b->ct->lock);
+	}
+	neigh_release(b->neigh);
+	dst_release(b->dst);
+	nf_ct_put(b->ct);
+	kfree(b);
+}
+
+/* Erase before release. On failure the PPE input is off for good, so the
+ * references can go: nothing bound can forward any more.
+ */
+static void r3g_drop(const unsigned long *victims)
+{
+	u32 slot;
+
+	lockdep_assert_held(&r3g_lock);
+	if (bitmap_empty(victims, DEF_ETRY_NUM))
+		return;
+	if (!ppe.quarantined && r3g_erase(&ppe, victims))
+		pr_crit("r3g_hnat: cannot confirm revocation, PPE disabled until reboot\n");
+	if (ppe.quarantined)
+		victims = bound;
+	for_each_set_bit(slot, victims, DEF_ETRY_NUM) {
+		if (!binds[slot])
+			continue;
+		r3g_release(slot);
+		count(S_REVOKED);
+	}
+}
+
+/* A packet that was already past the old ruleset must not bind afterwards.
+ * Its RX snapshot carries the previous epoch; bit 0 belongs to FE reset.
+ */
+static void r3g_revoke_all(void)
+{
+	atomic_add(2, &r3g_rx_epoch);
+	spin_lock_bh(&r3g_lock);
+	r3g_drop(bound);
+	spin_unlock_bh(&r3g_lock);
+	count(S_FLUSH);
+}
+
+static void r3g_gc_work(struct work_struct *work)
+{
+	u32 slot = 0;
+
+	/* Validate in short sections; a slot marked stale cannot be rebound
+	 * because it stays in the bound map until r3g_drop().
+	 */
+	while (slot < DEF_ETRY_NUM) {
+		u32 end = min_t(u32, slot + 256, DEF_ETRY_NUM);
+
+		rcu_read_lock();
+		spin_lock_bh(&r3g_lock);
+		for_each_set_bit_from(slot, bound, end) {
+			struct r3g_binding *b = binds[slot];
+
+			if (!r3g_same_tuple(&ppe.table[slot], &b->flow, BIND)) {
+				/* Aged out or closed by the hardware. DRAM alone does
+				 * not prove the cached copy is gone: erase it too.
+				 */
+				__set_bit(slot, stale);
+				count(S_AGED);
+			} else if (!r3g_still_valid(b)) {
+				__set_bit(slot, stale);
+			} else if (nf_ct_expires(b->ct) < b->timeout) {
+				WRITE_ONCE(b->ct->timeout, nfct_time_stamp + b->timeout);
+			}
+		}
+		spin_unlock_bh(&r3g_lock);
+		rcu_read_unlock();
+		slot = end;
+	}
+	spin_lock_bh(&r3g_lock);
+	bitmap_and(stale, stale, bound, DEF_ETRY_NUM);
+	r3g_drop(stale);
+	bitmap_zero(stale, DEF_ETRY_NUM);
+	spin_unlock_bh(&r3g_lock);
+	schedule_delayed_work(&r3g_gc, HZ);
+}
+
+static bool r3g_parse(const struct sk_buff *skb, const struct nf_conn *ct,
+		      enum ip_conntrack_info info, struct r3g_flow *f)
+{
+	enum ip_conntrack_dir dir = CTINFO2DIR(info);
+	const struct nf_conntrack_tuple *in = &ct->tuplehash[dir].tuple;
+	const struct nf_conntrack_tuple *out = &ct->tuplehash[!dir].tuple;
+	int off = skb_network_offset(skb);
+	const struct iphdr *ip;
+	struct iphdr iph;
+	const struct tcphdr *th;
+	struct tcphdr tcph;
+	const __be16 *ports;
+	__be16 _ports[2];
+
+	ip = skb_header_pointer(skb, off, sizeof(iph), &iph);
+	if (!ip || ip->version != 4 || ip->ihl != 5 || ip->ttl <= 1 ||
+	    ip_is_fragment(ip) || ip->protocol != nf_ct_protonum(ct) ||
+	    ipv4_is_multicast(ip->daddr) || ipv4_is_lbcast(ip->daddr))
+		return false;
+	if (ip->protocol == IPPROTO_TCP) {
+		th = skb_header_pointer(skb, off + sizeof(iph), sizeof(tcph), &tcph);
+		if (!th || th->syn || th->fin || th->rst)
+			return false;
+	} else if (ip->protocol != IPPROTO_UDP) {
+		return false;
+	}
+	ports = skb_header_pointer(skb, off + sizeof(iph), sizeof(_ports), _ports);
+	if (!ports)
+		return false;
+	/* The header must already be exactly what conntrack translates to. */
+	if (ip->saddr != out->dst.u3.ip || ip->daddr != out->src.u3.ip ||
+	    ports[0] != out->dst.u.all || ports[1] != out->src.u.all)
+		return false;
+	f->sip = ntohl(in->src.u3.ip);
+	f->dip = ntohl(in->dst.u3.ip);
+	f->sport = ntohs(in->src.u.all);
+	f->dport = ntohs(in->dst.u.all);
+	f->new_sip = ntohl(ip->saddr);
+	f->new_dip = ntohl(ip->daddr);
+	f->new_sport = ntohs(ports[0]);
+	f->new_dport = ntohs(ports[1]);
+	f->udp = ip->protocol == IPPROTO_UDP;
+	f->dscp = ip->tos;
+	return true;
+}
+
+static void r3g_commit(u32 slot, struct r3g_binding *b)
+{
+	struct foe_entry *foe = &ppe.table[slot], e;
+
+	r3g_fill(&e, &b->flow, foe_timestamp(hnat_priv, false));
+	memcpy(&foe->data, &e.data, sizeof(e.data));
+	/* The engine may read the slot as soon as the state turns BIND. */
+	wmb();
+	WRITE_ONCE(foe->info_blk1, e.info_blk1);
+	dma_wmb();
+	r3g_pulse();
+}
+
+static void r3g_try_bind(struct sk_buff *skb, const struct nf_hook_state *state,
+			 const struct r3g_rx_snapshot *rx)
+{
+	const struct net_device *mac = hnat_priv->eth->netdev[0];
+	u32 slot = rx->rxd4 & MTK_RXD4_FOE_ENTRY;
+	struct dst_entry *dst = skb_dst(skb);
+	enum ip_conntrack_info info;
+	struct r3g_binding *b;
+	struct neighbour *n;
+	struct nf_conn *ct;
+	struct rtable *rt;
+	__be32 nexthop;
+
+	if (!mac || rx->conduit != mac->ifindex || !v1_usable(slot, ppe.count) ||
+	    FIELD_GET(MTK_RXD4_PPE_CPU_REASON, rx->rxd4) != HIT_UNBIND_RATE_REACH ||
+	    skb->protocol != htons(ETH_P_IP) || skb->mark || skb->encapsulation ||
+	    skb_vlan_tag_present(skb) || skb_sec_path(skb) || nf_bridge_info_exists(skb) ||
+	    !(IPCB(skb)->flags & IPSKB_FORWARDED) || (IPCB(skb)->flags & IPSKB_DOREDIRECT) ||
+	    /* GRO aggregates plain segments: the first header is still exact. */
+	    (skb_is_gso(skb) && (skb_shinfo(skb)->gso_type &
+				 ~(SKB_GSO_TCPV4 | SKB_GSO_UDP_L4 | SKB_GSO_TCP_ECN |
+				   SKB_GSO_TCP_FIXEDID | SKB_GSO_DODGY)))) {
+		count(S_PACKET);
+		return;
+	}
+	ct = nf_ct_get(skb, &info);
+	if (!ct || (info != IP_CT_ESTABLISHED && info != IP_CT_ESTABLISHED_REPLY) ||
+	    !r3g_ct_ok(ct) || nf_ct_zone(ct)->id != NF_CT_DEFAULT_ZONE_ID ||
+	    nf_ct_ext_exist(ct, NF_CT_EXT_HELPER)) {
+		count(S_CT);
+		return;
+	}
+	if (!state->in || !state->out || !dst || dst->dev != state->out ||
+	    dst_xfrm(dst) || dst->lwtstate || dst_mtu(dst) < state->in->mtu) {
+		count(S_ROUTE);
+		return;
+	}
+	rt = dst_rtable(dst);
+	if (rt->rt_type != RTN_UNICAST || rt->rt_gw_family == AF_INET6) {
+		count(S_ROUTE);
+		return;
+	}
+	b = kzalloc(sizeof(*b), GFP_ATOMIC);
+	if (!b)
+		return;
+	if (!r3g_parse(skb, ct, info, &b->flow)) {
+		count(S_PACKET);
+		goto free;
+	}
+	nexthop = rt_nexthop(rt, ip_hdr(skb)->daddr);
+	n = neigh_lookup(&arp_tbl, &nexthop, dst->dev);
+	if (!n) {
+		count(S_ROUTE);
+		goto free;
+	}
+	neigh_ha_snapshot((char *)b->flow.dmac, n, dst->dev);
+	ether_addr_copy(b->flow.smac, dst->dev->dev_addr);
+	b->flow.port = r3g_egress_port(dst->dev, b->flow.dmac);
+	if (!is_valid_ether_addr(b->flow.dmac) || !r3g_ingress_ok(state->in, rx->ingress) ||
+	    !r3g_candidate(rx->epoch, atomic_read(&r3g_rx_epoch), rx->ingress, b->flow.port)) {
+		count(S_PATH);
+		goto put_neigh;
+	}
+	if (!dst_hold_safe(dst))
+		goto put_neigh;
+	nf_conntrack_get(&ct->ct_general);
+	b->ct = ct;
+	b->dst = dst;
+	b->neigh = n;
+	b->timeout = nf_ct_expires(ct);
+
+	if (!spin_trylock(&r3g_lock))
+		goto put_all;
+	/* Repeat what a concurrent revocation could have changed. */
+	if (ppe.hold || ppe.quarantined || binds[slot] || active >= R3G_MAX_BIND ||
+	    rx->epoch != atomic_read(&r3g_rx_epoch) || !r3g_still_valid(b) ||
+	    !r3g_same_tuple(&ppe.table[slot], &b->flow, UNBIND)) {
+		spin_unlock(&r3g_lock);
+		count(S_SLOT);
+		goto put_all;
+	}
+	if (!b->flow.udp) {
+		spin_lock(&ct->lock);
+		ct->proto.tcp.seen[0].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
+		ct->proto.tcp.seen[1].flags |= IP_CT_TCP_FLAG_BE_LIBERAL;
+		spin_unlock(&ct->lock);
+	}
+	binds[slot] = b;
+	__set_bit(slot, bound);
+	active++;
+	r3g_commit(slot, b);
+	spin_unlock(&r3g_lock);
+	count(S_BOUND);
+	return;
+
+put_all:
+	nf_ct_put(ct);
+	dst_release(dst);
+put_neigh:
+	neigh_release(n);
+free:
+	kfree(b);
+}
+
+static unsigned int r3g_postrouting(void *priv, struct sk_buff *skb,
+				    const struct nf_hook_state *state)
+{
+	const struct r3g_rx_snapshot *rx = skb_ext_find(skb, SKB_EXT_R3G_RX);
+
+	if (rx) {
+		count(S_SEEN);
+		local_bh_disable();
+		r3g_try_bind(skb, state, rx);
+		local_bh_enable();
+	}
+	return NF_ACCEPT;
+}
+
+static const struct nf_hook_ops r3g_hook = {
+	.hook = r3g_postrouting,
+	.pf = NFPROTO_IPV4,
+	.hooknum = NF_INET_POST_ROUTING,
+	.priority = NF_IP_PRI_LAST,
+};
+
+static void r3g_set_hold(u32 bit, bool on)
+{
+	spin_lock_bh(&r3g_lock);
+	if (on)
+		ppe.hold |= bit;
+	else
+		ppe.hold &= ~bit;
+	r3g_feed(&ppe, !on);
+	spin_unlock_bh(&r3g_lock);
+}
+
+static int r3g_netdev_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
+	bool conduit = dev == hnat_priv->eth->netdev[0];
+
+	if (!net_eq(dev_net(dev), &init_net))
+		return NOTIFY_DONE;
+	switch (event) {
+	case NETDEV_UP:
+		if (conduit)
+			r3g_set_hold(R3G_HOLD_LINK, false);
+		break;
+	case NETDEV_GOING_DOWN:
+		if (conduit)
+			r3g_set_hold(R3G_HOLD_LINK, true);
+		fallthrough;
+	case NETDEV_UNREGISTER:
+	case NETDEV_CHANGEUPPER:
+	case NETDEV_CHANGEADDR:
+	case NETDEV_CHANGEMTU:
+		r3g_revoke_all();
+		break;
+	case NETDEV_CHANGE:
+		if (!netif_carrier_ok(dev))
+			r3g_revoke_all();
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static int r3g_ruleset_event(struct notifier_block *nb, unsigned long event, void *net)
+{
+	if (net == &init_net)
+		r3g_revoke_all();
+	return NOTIFY_DONE;
+}
+
+static int r3g_neigh_event(struct notifier_block *nb, unsigned long event, void *ptr)
+{
+	if (event == NETEVENT_NEIGH_UPDATE && READ_ONCE(active))
+		mod_delayed_work(system_wq, &r3g_gc, 0);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block r3g_netdev_nb = { .notifier_call = r3g_netdev_event };
+static struct notifier_block r3g_ruleset_nb = { .notifier_call = r3g_ruleset_event };
+static struct notifier_block r3g_neigh_nb = { .notifier_call = r3g_neigh_event };
+
+static int status_show(struct seq_file *m, void *v)
+{
+	int i;
+
+	seq_printf(m, "owner vendor\nactive %u\nhold %u\nquarantined %d\nepoch %u\n",
+		   READ_ONCE(active), ppe.hold, ppe.quarantined, atomic_read(&r3g_rx_epoch));
+	seq_printf(m, "gdm1 %08x\nglo_cfg %08x\nflow_cfg %08x\ntb_cfg %08x\ncah_ctrl %08x\n",
+		   r3g_rd(R3G_GDM1), r3g_rd(R3G_PPE + PPE_GLO_CFG),
+		   r3g_rd(R3G_PPE + PPE_FLOW_CFG), r3g_rd(R3G_PPE + PPE_TB_CFG),
+		   r3g_rd(R3G_PPE + PPE_CAH_CTRL));
+	for (i = 0; i < S_MAX; i++)
+		seq_printf(m, "%s %d\n", stat_name[i], atomic_read(&stat[i]));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(status);
+
+static int bindings_show(struct seq_file *m, void *v)
+{
+	u32 slot;
+
+	spin_lock_bh(&r3g_lock);
+	for_each_set_bit(slot, bound, DEF_ETRY_NUM) {
+		const struct r3g_flow *f = &binds[slot]->flow;
+		__be32 a[4] = { htonl(f->sip), htonl(f->dip), htonl(f->new_sip), htonl(f->new_dip) };
+
+		seq_printf(m, "%u %s %pI4:%u>%pI4:%u nat %pI4:%u>%pI4:%u port %u ib1 %08x\n",
+			   slot, f->udp ? "udp" : "tcp", &a[0], f->sport, &a[1], f->dport,
+			   &a[2], f->new_sport, &a[3], f->new_dport, f->port,
+			   READ_ONCE(ppe.table[slot].info_blk1));
+	}
+	spin_unlock_bh(&r3g_lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(bindings);
+
+bool r3g_is_quarantined(void)
+{
+	return READ_ONCE(ppe.quarantined);
+}
+
+void r3g_quarantine(void)
+{
+	spin_lock_bh(&r3g_lock);
+	ppe.quarantined = 1;
+	r3g_feed(&ppe, 0);
+	spin_unlock_bh(&r3g_lock);
+}
+
+/* Called before the Ethernet driver touches the FE, and after it restarted
+ * DMA. mtk_open() leaves GMAC1 on PDMA, so the feed is only restored here.
+ */
+void r3g_reset_begin(void)
+{
+	r3g_set_hold(R3G_HOLD_RESET, true);
+	r3g_revoke_all();
+}
+
+void r3g_reset_end(void)
+{
+	r3g_set_hold(R3G_HOLD_RESET, false);
+}
+
+int r3g_bind_start(void)
+{
+	int err;
+
+	/* A previous unload that could not confirm the drain is final. */
+	if (ppe.quarantined)
+		return -EIO;
+	ppe.table = hnat_priv->foe_table_cpu[0];
+	ppe.count = hnat_priv->foe_etry_num;
+	ppe.hold = R3G_HOLD_INIT | R3G_HOLD_LINK;
+	INIT_DELAYED_WORK(&r3g_gc, r3g_gc_work);
+
+	/* Replays NETDEV_UP when the conduit is already running. */
+	err = register_netdevice_notifier(&r3g_netdev_nb);
+	if (err)
+		return err;
+	err = blocking_notifier_chain_register(&r3g_ruleset_chain, &r3g_ruleset_nb);
+	if (err)
+		goto netdev;
+	err = register_netevent_notifier(&r3g_neigh_nb);
+	if (err)
+		goto ruleset;
+	err = nf_register_net_hook(&init_net, &r3g_hook);
+	if (err)
+		goto neigh;
+	r3g_dir = debugfs_create_dir("r3g_hnat", NULL);
+	debugfs_create_file("status", 0400, r3g_dir, NULL, &status_fops);
+	debugfs_create_file("bindings", 0400, r3g_dir, NULL, &bindings_fops);
+	atomic_inc(&r3g_rx_users);
+	schedule_delayed_work(&r3g_gc, HZ);
+	r3g_set_hold(R3G_HOLD_INIT, false);
+	return 0;
+
+neigh:
+	unregister_netevent_notifier(&r3g_neigh_nb);
+ruleset:
+	blocking_notifier_chain_unregister(&r3g_ruleset_chain, &r3g_ruleset_nb);
+netdev:
+	unregister_netdevice_notifier(&r3g_netdev_nb);
+	cancel_delayed_work_sync(&r3g_gc);
+	return err;
+}
+
+void r3g_bind_stop(void)
+{
+	r3g_set_hold(R3G_HOLD_INIT, true);
+	atomic_dec(&r3g_rx_users);
+	debugfs_remove_recursive(r3g_dir);
+	nf_unregister_net_hook(&init_net, &r3g_hook);
+	unregister_netevent_notifier(&r3g_neigh_nb);
+	blocking_notifier_chain_unregister(&r3g_ruleset_chain, &r3g_ruleset_nb);
+	unregister_netdevice_notifier(&r3g_netdev_nb);
+	synchronize_net();
+	cancel_delayed_work_sync(&r3g_gc);
+	r3g_revoke_all();
+}

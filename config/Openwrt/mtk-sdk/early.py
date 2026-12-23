@@ -13,7 +13,8 @@ cache = Path(sys.argv[1]).resolve()
 cache.mkdir(exist_ok=True)
 sdk = cache / "vendor"
 sdk.mkdir(exist_ok=True)
-files = {ETH+"mtk_ppe.c", ETH+"mtk_ppe.h", ETH+"mtk_eth_soc.c", ETH+"mtk_ppe_offload.c", "net/Kconfig",
+files = {ETH+"mtk_ppe.c", ETH+"mtk_ppe.h", ETH+"mtk_eth_soc.c", ETH+"mtk_eth_soc.h",
+         "net/netfilter/core.c", "net/netfilter/nf_tables_api.c", ETH+"mtk_ppe_offload.c", "net/Kconfig",
          "include/linux/skbuff.h", "net/core/skbuff.c", "include/linux/netdevice.h"}
 digests = here / "sdk.sha256"
 names = [line.split()[1] for line in digests.read_text().splitlines()]
@@ -44,7 +45,15 @@ config = (ramips/"mt7621/config-6.12").read_text().splitlines()
 for flag in ["SOC_MT7621", "NET_MEDIATEK_SOC", "NET_DSA", "NET_DSA_MT7530", "NET_DSA_TAG_MTK"]:
     require(f"CONFIG_{flag}=y" in config, "Missing MT7621 prerequisite: "+flag)
 require("CONFIG_SWCONFIG=y" not in config, "unexpected switch architecture")
-dts = (ramips/"dts/mt7621_xiaomi_mi-router-3g.dts").read_text()
+dts_path = "target/linux/ramips/dts/mt7621_xiaomi_mi-router-3g.dts"
+with TemporaryDirectory() as tmp:
+    dest = Path(tmp)/dts_path
+    dest.parent.mkdir(parents=True)
+    shutil.copyfile(dts_path, dest)
+    apply(tmp, (here/"dts-owner.patch").read_bytes())
+    dts = dest.read_text()
+require(dts.count('compatible = "mediatek,mtk-hnat_v1";') == 1 and "mtketh-soc = <&ethernet>;" in dts,
+        "vendor PPE node missing")
 for port, label in enumerate(["wan", "lan2", "lan1"], 1):
     require(re.search(r'port@%d\s*\{[^}]*label\s*=\s*"%s"' % (port, label),dts),
             "R3G port mapping changed: "+label)
@@ -55,29 +64,29 @@ for hashes in [digests, here/"kernel-inputs.sha256"]:
     subprocess.run(["sha256sum","-c",str(hashes)],cwd=cache,check=True)
 for name in names:
     shutil.copyfile(cache/name, sdk/name)
-for name in ["mt7621-v1.patch","wired-path.patch","v1-drain.patch","v1-guard.patch"]:
+for name in ["mt7621-v1.patch","wired-path.patch","v1-drain.patch","v1-guard.patch","v1-takeover.patch"]:
     apply(sdk, (here/name).read_bytes())
 for src in sdk.glob("*.[ch]"):
     require(not re.search(r'\b(?:ndo_flow_offload_check|ndo_flow_offload_stats64_add|flow_offload_hw_path|dsa_queue_count)\b',src.read_text()),
             "legacy API in "+src.name)
 core = (sdk/"hnat.c").read_text()
-guard = """if (hnat_priv->eth->soc->offload_version || hnat_priv->eth->ppe[0]) {
+guard = """if (!hnat_priv->eth->r3g_vendor_ppe ||
+        hnat_priv->eth->soc->offload_version || hnat_priv->eth->ppe[0]) {
         put_device(&eth_pdev->dev);
         return -EBUSY;
     }"""
 before_map, marker, _ = core.partition("hnat_priv->fe_base = devm_ioremap")
 require(marker and " ".join(guard.split()) in " ".join(before_map.split()) and
         "hnat_priv->ppe_num = 1;" in core, "PPE ownership changed")
+body = core[core.index("int hnat_enable_hook(void)"):core.index("int hnat_warm_init(void)")]
+require("r3g_bind_start()" in body and "hnat_register_nf_hooks" not in core and
+        "hnat_init_debugfs" not in core and "hnat_api_init" not in core,
+        "a vendor path can write entries behind the binding table")
 for src in ["r3g_watch.c","r3g_lifecycle.c"]:
     require(not re.search(r'\b(?:writel|mtk_foe_entry_commit|mtk_foe_entry_clear|mtk_ppe_start|mtk_ppe_stop|mtk_flow_offload_cmd)\s*\(', (here/src).read_text()),
             "PPE writer in observer "+src)
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
-    test = root/"v1-test"
-    subprocess.run(["cc","-Wall","-Wextra","-Werror","-fsanitize=undefined",
-                    "-fno-sanitize-recover=all",str(here/"v1_test.c"),"-o",str(test)],check=True)
-    subprocess.run([str(test)],check=True)
-    print("V1 admission, reserved slots, stale revoke and drain failure passed")
     for name in files:
         dest = root/name
         dest.parent.mkdir(parents=True,exist_ok=True)
@@ -90,6 +99,13 @@ with TemporaryDirectory() as tmp:
                     apply(root, chunk)
     for patch in sorted(here.glob("999-*.patch")):
         apply(root,patch.read_bytes())
+    # Run the module's own r3g_v1.h against the patched headers and native encoder.
+    subprocess.run([sys.executable,str(here/"v1_gen.py"),str(sdk/"hnat.h"),str(root/ETH),tmp],check=True)
+    test = root/"v1-test"
+    subprocess.run(["clang","-I",tmp,"-I",str(here),"-O1","-Wall","-Wextra","-Werror",
+                    "-Wno-unused-parameter","-fsanitize=undefined","-fno-sanitize-recover=all",
+                    str(here/"v1_test.c"),"-o",str(test)],check=True)
+    subprocess.run([str(test)],check=True)
     ppe = (root/ETH/"mtk_ppe.c").read_text()
     require(ppe.index("__mtk_foe_entry_commit(ppe, &entry->data, hash)") <
             ppe.index("r3g_map(ppe, entry, skb, hash)") and
@@ -98,9 +114,20 @@ with TemporaryDirectory() as tmp:
     net = (root/"include/linux/netdevice.h").read_text()
     for api in ["dev_fill_forward_path(", "DEV_PATH_DSA", "DEV_PATH_BRIDGE"]:
         require(api in net,"forwarding API changed: "+api)
-    fe = (root/ETH/"mtk_eth_soc.c").read_text().split("static void mtk_pending_work(struct work_struct *work)\n{")[-1]
+    soc = (root/ETH/"mtk_eth_soc.c").read_text()
+    probe = soc[soc.index("static int mtk_probe("):]
+    require(probe.index("if (mtk_vendor_ppe(eth))") < probe.index("soc->offload_version = 0;") <
+            probe.index("eth->r3g_vendor_ppe = true;") < probe.index("devm_platform_ioremap_resource("),
+            "PPE must be ceded before any register is mapped")
+    nft = (root/"net/netfilter/nf_tables_api.c").read_text()
+    nft = nft[nft.index("static int nf_tables_commit(struct net *net"):]
+    require(nft.index("net->nft.gencursor = nft_gencursor_next(net);") <
+            nft.index("blocking_notifier_call_chain(&r3g_ruleset_chain, 0, net);") <
+            nft.index("nf_tables_commit_release(net);"), "revocation must follow the generation switch")
+    fe = soc.split("static void mtk_pending_work(struct work_struct *work)\n{")[-1]
     events = ["atomic_or(1, &r3g_rx_epoch)", "&r3g_fe_reset_chain, 0", "mtk_stop(",
-              "if (!mtk_hw_init(eth, true))", "&r3g_fe_reset_chain, 1", "atomic_inc(&r3g_rx_epoch)", "mtk_open("]
+              "if (!mtk_hw_init(eth, true))", "&r3g_fe_reset_chain, 1", "atomic_inc(&r3g_rx_epoch)", "mtk_open(",
+              "&r3g_fe_reset_chain, 2"]
     pos = [fe.index(x) for x in events]
     require(pos == sorted(pos), "reset lifecycle changed")
     off = (root/ETH/"mtk_ppe_offload.c").read_text()

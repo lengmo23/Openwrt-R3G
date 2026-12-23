@@ -1,5 +1,9 @@
 # R3G MTK SDK experiment — compatibility preflight
 
+The sections are in chronological order. The current design is the last one,
+"Vendor-owned plain IPv4 path". Earlier statements that the native driver
+always owns the PPE describe earlier revisions.
+
 This branch is isolated from the verified OpenWrt 25.12.7 + Full Cone NAT build
 (`bbd54d19c8ea358c8e272ce693c67131b11b218f`). No MTK firmware has been produced.
 The verified baseline remains available on `migration/openwrt-25.12.7`.
@@ -220,9 +224,96 @@ prove the timing of a successful CAH_X_MODE pulse or make SDK activation safe.
    under load. Check observer unload counters. Exercise link flap, bridge
    membership changes and FE reset. Reject stale epochs and wrong serials.
    PPPoE, VLAN and Wi-Fi remain outside SDK scope.
-4. Stop before SDK ownership until the V1 cache-drain completion condition
-   and DMA quiescence have documentation or independent bench measurements.
-   A future exclusive backend must receive native-equivalent flowtable
+4. Superseded for bench use by the section below. For any image that is
+   written to flash it still holds: no SDK ownership until the V1 cache-drain
+   completion condition and DMA quiescence have been measured. An
+   exclusive backend must receive native-equivalent flowtable
    replace/destroy/stats operations and own its own mapping. Never replay
    a native slot into that backend. Test busy timeout with learning stopped,
    GMAC back on PDMA, no DMA reuse and no packets forwarded after revocation.
+
+## Vendor-owned plain IPv4 path
+
+Status: source, host tests and local type checks only until the CI run for
+this revision has passed. Nothing here has run on a router. The kernel from
+this branch must not be written to flash.
+
+### Ownership
+
+`dts-owner.patch` adds one `mediatek,mtk-hnat_v1` node. `mtk_probe()` sees it
+before it maps a register and leaves the PPE alone for the whole boot
+(`offload_version = 0`, `ppe_num = 0`, `r3g_vendor_ppe = true`). The vendor
+probe requires that flag. There is no runtime switch. Without the module,
+GMAC1 stays on PDMA and all traffic is routed in software. Native hardware
+flow offload returns EOPNOTSUPP on this kernel, so leave the firewall4
+flow offloading options off.
+
+### Datapath
+
+The vendor hooks, debugfs, API, roaming and teardown paths expect skb headroom
+metadata that this Ethernet driver never writes. They are not registered.
+`r3g_bind.c` adds one IPv4 POSTROUTING hook at the last priority. It binds only
+TCP/UDP between WAN (port 1) and LAN (ports 2, 3), untagged, no PPPoE, with
+
+- an RX snapshot of the current epoch and reason "unbind rate reached",
+- an assured, established conntrack without helper, mark, zone, sequence
+  adjustment or software offload, and headers equal to its reverse tuple,
+- a unicast route without xfrm or tunnel, sufficient MTU, a valid neighbour,
+- a DSA egress port, and an UNBIND slot whose five-tuple is the same flow.
+
+Everything else keeps the software path. The entry encoding is compared bit by
+bit with the native 6.12 V1 encoder. The one difference is the port accounting
+group: 0x3f as in the MT7621 vendor driver, 0x1f in the native one.
+
+### Revocation
+
+A binding pins its conntrack, route and neighbour. nftables commits and link,
+bridge, address or MTU changes revoke all bindings before they return. The RX
+epoch advances first, so packets that passed the old ruleset cannot bind.
+Conntrack, route, neighbour and bridge FDB changes are found by a one second
+scan. `r3g_erase()` moves GMAC1 to PDMA, stops the table scan, waits for idle,
+invalidates, pulses the cache, waits again and reads the entries back. Any
+timeout or surviving entry leaves GMAC1 on PDMA until reboot and keeps the
+DMA table allocated.
+
+FE reset has three stages: 0 stops the feed and revokes everything, 1
+reinitialises the engine, 2 restores the feed after DMA restarted, only if
+stage 1 succeeded.
+
+Register values that differ between the SDK and the MT7621 drivers follow the
+MT7621 ones (LEDE c6e446b1 `mt7621-vendor/mtk_hnat` and native `mtk_ppe.c`):
+FLOW_CFG bits 0-2 clear, IP_PROT_CHK all ones, no keepalive, no multicast
+table, no CAH_DBG reads or line locking, no FE_GLO_CFG writes.
+
+### Known limits
+
+- V1 has no completion status for the cache pulse. `v1_test.c` shows that a
+  pulse that silently does nothing cannot be detected. Bench test 5 decides.
+- Rules changed through xtables-legacy, or removed because an nftables table
+  owner exited, do not revoke. Use firewall4 only.
+- Every nftables commit revokes everything, including dnsmasq or proxy nftset
+  updates. Frequent updates cost throughput, not correctness.
+- A deleted conntrack can keep forwarding for up to about one second.
+- Conntrack accounting misses hardware packets. IPv6, PPPoE, VLAN and Wi-Fi
+  are not accelerated.
+
+### Bench plan (RAM boot, serial console, recovery at hand)
+
+1. Boot without the module. dmesg shows "PPE left to the vendor HNAT driver".
+   Routing works, `flow_offloading` and `flow_offloading_hw` are 0.
+2. Load mtkhnat. `/sys/kernel/debug/r3g_hnat/status` shows owner vendor, hold 0,
+   quarantined 0, gdm1 low half 4444. Record all register values.
+3. One TCP and one UDP flow per direction, LAN 2 and LAN 3. `bindings` lists
+   them. During iperf3, softirq load drops and `rate_reached` stops growing.
+   Capture on both sides: addresses, ports, checksums, TTL minus one, MACs.
+4. Same with software routing only (module absent) as the reference.
+5. Under load, add an nft drop rule for the bound flow. Forwarding must stop
+   at once and stay stopped. Repeat 1000 times with changing flows, and with
+   `conntrack -D` (limit one second). One forwarded packet afterwards fails V1
+   erasure, and this design with it.
+6. Under load: pull each cable, move a client between LAN 2 and 3, take eth0
+   down and up, change an IP address. No stale forwarding, traffic recovers.
+7. Trigger an FE reset under load. The epoch ends even, the feed returns, new
+   flows bind, no stall.
+8. Unload and reload the module under load. Then 24 h mixed traffic.
+   `quarantined` must stay 0. Any "PPE disabled until reboot" is a stop.

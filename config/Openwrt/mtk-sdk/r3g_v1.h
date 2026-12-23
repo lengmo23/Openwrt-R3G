@@ -1,0 +1,158 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/* MT7621 V1.1 wired IPv4 entry encoding and the erase barrier.
+ * v1_test.c compiles this same file against a simulated PPE, so nothing here
+ * may depend on the kernel beyond the r3g_rd/r3g_wr/r3g_wait accessors.
+ */
+#include "rx_policy.h"
+
+struct r3g_flow {
+	u32 sip, dip, new_sip, new_dip;		/* host order, as the PPE stores them */
+	u16 sport, dport, new_sport, new_dport;
+	u8 smac[6], dmac[6];
+	u8 port, udp, dscp;
+};
+
+enum r3g_hold { R3G_HOLD_INIT = 1, R3G_HOLD_LINK = 2, R3G_HOLD_RESET = 4 };
+
+struct r3g_ppe {
+	struct foe_entry *table;
+	u32 count;
+	u32 hold;	/* any bit set: GMAC1 must not feed the PPE */
+	int quarantined;	/* one way until a board reset */
+};
+
+/* Superset of the slots both the native driver and the SDK reserve. */
+static int v1_usable(u32 i, u32 count)
+{
+	if (i >= count || i == 0x3fff)
+		return 0;
+	switch (i & 127) {
+	case 12: case 25: case 38: case 51:
+	case 76: case 89: case 102: case 115:
+		return 0;
+	default:
+		return 1;
+	}
+}
+
+static void r3g_fill(struct foe_entry *e, const struct r3g_flow *f, u32 stamp)
+{
+	struct hnat_ipv4_hnapt *h = &e->ipv4_hnapt;
+
+	memset(e, 0, sizeof(*e));
+	h->sip = f->sip;
+	h->dip = f->dip;
+	h->sport = f->sport;
+	h->dport = f->dport;
+	h->new_sip = f->new_sip;
+	h->new_dip = f->new_dip;
+	h->new_sport = f->new_sport;
+	h->new_dport = f->new_dport;
+	h->iblk2.dp = NR_GMAC1_PORT;
+	h->iblk2.port_mg = 0x3f;
+	h->iblk2.port_ag = 0x3f;
+	h->iblk2.dscp = f->dscp;
+	h->sp_tag = 1U << f->port;	/* MTK special tag, egress port bitmap */
+	h->dmac_hi = (u32)f->dmac[0] << 24 | f->dmac[1] << 16 | f->dmac[2] << 8 | f->dmac[3];
+	h->dmac_lo = f->dmac[4] << 8 | f->dmac[5];
+	h->smac_hi = (u32)f->smac[0] << 24 | f->smac[1] << 16 | f->smac[2] << 8 | f->smac[3];
+	h->smac_lo = f->smac[4] << 8 | f->smac[5];
+	e->bfib1.time_stamp = stamp & 0x7fff;
+	e->bfib1.vlan_layer = 1;
+	e->bfib1.cah = 1;
+	e->bfib1.ttl = 1;
+	e->bfib1.pkt_type = IPV4_HNAPT;
+	e->bfib1.udp = f->udp;
+	e->bfib1.state = BIND;
+}
+
+/* The hardware parsed the original tuple. Never trust the index alone. */
+static int r3g_same_tuple(const struct foe_entry *foe, const struct r3g_flow *f, u32 state)
+{
+	struct foe_entry e;
+
+	e.info_blk1 = READ_ONCE(foe->info_blk1);
+	return e.bfib1.state == state && e.bfib1.pkt_type == IPV4_HNAPT &&
+	       !e.bfib1.sta && e.bfib1.udp == f->udp &&
+	       foe->ipv4_hnapt.sip == f->sip && foe->ipv4_hnapt.dip == f->dip &&
+	       foe->ipv4_hnapt.sport == f->sport && foe->ipv4_hnapt.dport == f->dport;
+}
+
+/* Only ever swap PDMA and PPE. The Ethernet driver parks the GMAC on DROP
+ * while it is stopped, and that must survive.
+ */
+static void r3g_feed(const struct r3g_ppe *p, int on)
+{
+	u32 v = r3g_rd(R3G_GDM1);
+
+	on = on && !p->hold && !p->quarantined;
+	if ((v & GDM_ALL_FRC_MASK) == (on ? BITS_GDM_ALL_FRC_P_CPU_PDMA : BITS_GDM_ALL_FRC_P_PPE))
+		r3g_wr(R3G_GDM1, (v & ~GDM_ALL_FRC_MASK) |
+			(on ? BITS_GDM_ALL_FRC_P_PPE : BITS_GDM_ALL_FRC_P_CPU_PDMA));
+}
+
+/* Cache invalidate as in the LEDE MT7621 driver and mtk_ppe_cache_clear().
+ * There is no completion status on V1, so r3g_erase() only relies on it with
+ * the input stopped and the engine idle. The later SDK sequence reads 0x190
+ * and locks a cache line; neither MT7621 driver does that.
+ */
+static void r3g_pulse(void)
+{
+	u32 v = r3g_rd(R3G_PPE + PPE_CAH_CTRL);
+
+	r3g_wr(R3G_PPE + PPE_CAH_CTRL, v | CAH_X_MODE);
+	r3g_wr(R3G_PPE + PPE_CAH_CTRL, v & ~CAH_X_MODE);
+}
+
+static int r3g_idle(void)
+{
+	int i;
+
+	for (i = 0; i < 1000; i++) {
+		if (!(r3g_rd(R3G_PPE + PPE_GLO_CFG) & (1U << 31)))
+			return 0;
+		r3g_wait();
+	}
+	return -ETIMEDOUT;
+}
+
+/* Returns 0 once no victim can forward. Any doubt leaves GMAC1 on PDMA for
+ * good: all traffic then takes the software path and its firewall.
+ */
+static int r3g_erase(struct r3g_ppe *p, const unsigned long *victims)
+{
+	struct foe_entry e;
+	u32 i, tb;
+
+	if (p->quarantined)
+		return -ETIMEDOUT;
+	r3g_feed(p, 0);
+	tb = r3g_rd(R3G_PPE + PPE_TB_CFG);
+	r3g_wr(R3G_PPE + PPE_TB_CFG, tb & ~SCAN_MODE);
+	if (r3g_idle())
+		goto quarantine;
+	for (i = 0; i < p->count; i++) {
+		if (!test_bit(i, victims))
+			continue;
+		e.info_blk1 = READ_ONCE(p->table[i].info_blk1);
+		e.bfib1.state = INVALID;
+		WRITE_ONCE(p->table[i].info_blk1, e.info_blk1);
+	}
+	wmb();
+	r3g_pulse();
+	if (r3g_idle())
+		goto quarantine;
+	for (i = 0; i < p->count; i++) {
+		if (!test_bit(i, victims))
+			continue;
+		e.info_blk1 = READ_ONCE(p->table[i].info_blk1);
+		if (e.bfib1.state == BIND)
+			goto quarantine;
+	}
+	r3g_wr(R3G_PPE + PPE_TB_CFG, tb);
+	r3g_feed(p, 1);
+	return 0;
+quarantine:
+	p->quarantined = 1;
+	return -ETIMEDOUT;
+}

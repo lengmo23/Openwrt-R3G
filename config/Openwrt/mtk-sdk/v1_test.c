@@ -1,39 +1,285 @@
 // SPDX-License-Identifier: GPL-2.0-only
+/* Host tests of the exact code in r3g_v1.h. gen.h holds the pinned SDK entry
+ * layout and register masks, native.h the 6.12 native V1 entry encoder. The
+ * PPE below is a model with injectable faults. It says nothing about real
+ * MT7621 timing.
+ */
+#undef NDEBUG
 #include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+typedef uint64_t u64;
 typedef uint32_t u32;
-#include "v1_control.h"
-static int drained;
-static int erase(u32 i) { assert(i == 9); return drained; }
+typedef uint16_t u16;
+typedef uint8_t u8;
+#define BIT(n) (1U << (n))
+#define GENMASK(h, l) (((~0U) << (l)) & (~0U >> (31 - (h))))
+#define READ_ONCE(x) (*(volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) (*(volatile __typeof__(x) *)&(x) = (v))
+#define wmb() __sync_synchronize()
+#define __packed __attribute__((packed))
+#define __aligned(n) __attribute__((aligned(n)))
+#define ETH_ALEN 6
+#include "gen.h"
+
+/* Just enough kernel for the unmodified native encoder. */
+typedef u32 __be32;
+typedef u16 __be16;
+#define ETH_P_IP 0x0800
+#define ETH_P_IPV6 0x86dd
+#define IPPROTO_TCP 6
+#define IPPROTO_UDP 17
+#define fallthrough __attribute__((fallthrough))
+#define FIELD_PREP(m, v) (((u32)(v) << __builtin_ctz(m)) & (m))
+#define FIELD_GET(m, v) (((v) & (m)) >> __builtin_ctz(m))
+#define WARN_ON_ONCE(x) assert(!(x))
+#define be32_to_cpu __builtin_bswap32
+#define be16_to_cpu __builtin_bswap16
+#define ether_addr_copy(d, s) memcpy(d, s, 6)
+#define is_multicast_ether_addr(a) ((a)[0] & 1)
+struct mtk_soc_data { int offload_version; };
+struct mtk_eth { const struct mtk_soc_data *soc; };
+#define mtk_is_netsys_v2_or_greater(eth) ((void)(eth), 0)
+static u32 get_unaligned_be32(const u8 *p) { return (u32)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
+static u16 get_unaligned_be16(const u8 *p) { return p[0] << 8 | p[1]; }
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "native.h"
+#pragma GCC diagnostic pop
+
+#define N 1024
+#define R3G_GDM1 GDMA1_FWD_CFG
+#define R3G_PPE 0xe00
+static struct foe_entry dram[N], cache[N];
+static u8 cached[N];
+static u32 regs[0x2000 / 4], pulses, waits;
+static int busy_from, stuck, busy_after_pulse, no_pulse, writeback = -1;
+
+static int test_bit(u32 n, const unsigned long *m)
+{
+	return m[n / (8 * sizeof(*m))] >> (n % (8 * sizeof(*m))) & 1;
+}
+static void set(u32 n, unsigned long *m)
+{
+	m[n / (8 * sizeof(*m))] |= 1UL << (n % (8 * sizeof(*m)));
+}
+static u32 r3g_rd(u32 r)
+{
+	u32 v = regs[r / 4];
+
+	if (r == R3G_PPE + PPE_GLO_CFG && (stuck || busy_from > 0)) {
+		busy_from--;
+		v |= 1U << 31;
+	}
+	return v;
+}
+static void r3g_wr(u32 r, u32 v)
+{
+	if (r == R3G_PPE + PPE_CAH_CTRL && (v & CAH_X_MODE)) {
+		/* Input must be off and the scanner stopped whenever we rely on it. */
+		pulses++;
+		busy_from = busy_after_pulse;
+		if (writeback >= 0)
+			dram[writeback] = cache[writeback];
+		if (!no_pulse)
+			memset(cached, 0, sizeof(cached));
+	}
+	regs[r / 4] = v;
+}
+static void r3g_wait(void) { waits++; }
+#include "r3g_v1.h"
+
+/* Would a packet for this slot be forwarded in hardware right now? */
+static int forwards(u32 i)
+{
+	const struct foe_entry *e = cached[i] ? &cache[i] : &dram[i];
+
+	return (regs[R3G_GDM1 / 4] & 0xffff) == BITS_GDM_ALL_FRC_P_PPE &&
+	       e->bfib1.state == BIND;
+}
+
+static const struct r3g_flow flow = {
+	.sip = 0xc0a80123, .dip = 0x08080404, .new_sip = 0x64400102, .new_dip = 0x08080404,
+	.sport = 51234, .dport = 443, .new_sport = 40001, .new_dport = 443,
+	.smac = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 },
+	.dmac = { 0x06, 0xaa, 0xbb, 0xcc, 0xdd, 0xee }, .port = 1, .udp = 0, .dscp = 0 };
+
+static struct r3g_ppe fresh(void)
+{
+	struct r3g_ppe p = { .table = dram, .count = N };
+
+	memset(dram, 0, sizeof(dram));
+	memset(cached, 0, sizeof(cached));
+	memset(regs, 0, sizeof(regs));
+	regs[R3G_GDM1 / 4] = 0x01700000 | BITS_GDM_ALL_FRC_P_PPE;
+	regs[(R3G_PPE + PPE_TB_CFG) / 4] = 2U << 16 | 3U << 4 | 3;
+	regs[(R3G_PPE + PPE_CAH_CTRL) / 4] = CAH_EN;
+	busy_from = stuck = busy_after_pulse = no_pulse = 0;
+	writeback = -1;
+	pulses = waits = 0;
+	for (u32 i = 0; i < 8; i++) {
+		r3g_fill(&dram[i], &flow, 77);
+		cache[i] = dram[i];
+		cached[i] = 1;
+		assert(forwards(i));
+	}
+	return p;
+}
+
+/* What mtk_flow_offload_replace() builds on MT7621 (offload_version 1). */
+static void native_entry(struct mtk_foe_entry *e, const struct r3g_flow *f)
+{
+	static const struct mtk_soc_data soc = { .offload_version = 1 };
+	struct mtk_eth eth = { .soc = &soc };
+	u8 s[6], d[6];
+
+	memcpy(s, f->smac, 6);
+	memcpy(d, f->dmac, 6);
+	assert(!mtk_foe_entry_prepare(&eth, e, MTK_PPE_PKT_TYPE_IPV4_HNAPT,
+				      f->udp ? IPPROTO_UDP : IPPROTO_TCP, NR_GMAC1_PORT, s, d));
+	assert(!mtk_foe_entry_set_ipv4_tuple(&eth, e, 0, be32_to_cpu(f->sip), be16_to_cpu(f->sport),
+					     be32_to_cpu(f->dip), be16_to_cpu(f->dport)));
+	assert(!mtk_foe_entry_set_ipv4_tuple(&eth, e, 1, be32_to_cpu(f->new_sip), be16_to_cpu(f->new_sport),
+					     be32_to_cpu(f->new_dip), be16_to_cpu(f->new_dport)));
+	assert(!mtk_foe_entry_set_dsa(&eth, e, f->port));
+}
+
+static void encoding(void)
+{
+	for (int udp = 0; udp < 2; udp++)
+		for (int port = 1; port <= 3; port++) {
+			struct r3g_flow f = flow;
+			struct foe_entry e;
+			struct mtk_foe_entry ref;
+			u32 a[20], b[20], ib2 = 4;
+
+			f.port = port;
+			f.udp = udp;
+			r3g_fill(&e, &f, 0x12345);
+			native_entry(&ref, &f);
+			memcpy(a, &e, sizeof(a));
+			memcpy(b, &ref, sizeof(b));
+			assert(e.bfib1.time_stamp == (0x12345 & 0x7fff));
+			a[0] &= ~0x7fffU;
+			/* The only intended difference: port account group 0x3f as in
+			 * the vendor driver, 0x1f in the native one. */
+			assert((a[ib2] ^ b[ib2]) == (0x3fU ^ 0x1fU) << 18);
+			a[ib2] = b[ib2];
+			for (int i = 0; i < 20; i++)
+				if (a[i] != b[i]) {
+					printf("word %d vendor %08x native %08x\n", i, a[i], b[i]);
+					assert(0);
+				}
+		}
+}
+
+static void tuples(void)
+{
+	struct foe_entry e;
+	struct r3g_flow f;
+
+	r3g_fill(&e, &flow, 1);
+	e.bfib1.state = UNBIND;
+	assert(r3g_same_tuple(&e, &flow, UNBIND) && !r3g_same_tuple(&e, &flow, BIND));
+#define DIFF(member) do { f = flow; f.member ^= 1; assert(!r3g_same_tuple(&e, &f, UNBIND)); } while (0)
+	DIFF(sip); DIFF(dip); DIFF(sport); DIFF(dport); DIFF(udp);
+	e.bfib1.sta = 1;
+	assert(!r3g_same_tuple(&e, &flow, UNBIND));
+	e.bfib1.sta = 0;
+	e.bfib1.pkt_type = IPV6_5T_ROUTE;
+	assert(!r3g_same_tuple(&e, &flow, UNBIND));
+}
+
+static void erase(void)
+{
+	unsigned long v[N / 8 / sizeof(long)] = {0};
+	struct r3g_ppe p = fresh();
+	u32 tb = regs[(R3G_PPE + PPE_TB_CFG) / 4], gdm = regs[R3G_GDM1 / 4];
+
+	set(3, v);
+	set(5, v);
+	busy_from = 4;
+	assert(!r3g_erase(&p, v) && !p.quarantined && pulses == 1 && waits >= 3);
+	for (u32 i = 0; i < 8; i++)
+		assert(forwards(i) == (i != 3 && i != 5));
+	assert(regs[(R3G_PPE + PPE_TB_CFG) / 4] == tb && regs[R3G_GDM1 / 4] == gdm);
+	assert(regs[(R3G_PPE + PPE_CAH_CTRL) / 4] == CAH_EN);
+
+	/* Engine never idles: nothing may forward again, including later calls. */
+	p = fresh();
+	stuck = 1;
+	assert(r3g_erase(&p, v) && p.quarantined);
+	for (u32 i = 0; i < 8; i++)
+		assert(!forwards(i));
+	stuck = 0;
+	r3g_feed(&p, 1);
+	assert(r3g_erase(&p, v) && !forwards(0));
+
+	/* One timeout is final even if the engine idles right after it, both
+	 * before anything was erased and after the pulse.
+	 */
+	p = fresh();
+	busy_from = 1000;
+	assert(r3g_erase(&p, v) && p.quarantined && !pulses && !forwards(0) && !forwards(3));
+	assert(dram[3].bfib1.state == BIND);
+	p = fresh();
+	busy_after_pulse = 1000;
+	assert(r3g_erase(&p, v) && p.quarantined && pulses == 1 && !forwards(0) && !forwards(3));
+
+	/* A late write-back resurrects a victim in DRAM: detected. */
+	p = fresh();
+	writeback = 3;
+	assert(r3g_erase(&p, v) && p.quarantined && !forwards(3) && !forwards(0));
+
+	/* Known limit: a pulse that does nothing is invisible to software. */
+	p = fresh();
+	no_pulse = 1;
+	assert(!r3g_erase(&p, v) && forwards(3));
+	puts("NOTE: a silently ineffective V1 cache pulse is NOT detectable; bench test required");
+}
+
+static void feed(void)
+{
+	struct r3g_ppe p = fresh();
+	unsigned long none[N / 8 / sizeof(long)] = {0};
+
+	for (u32 bit = 1; bit < 8; bit++) {
+		p.hold = bit;
+		r3g_feed(&p, 0);
+		r3g_feed(&p, 1);
+		assert(!forwards(0));
+		assert(!r3g_erase(&p, none) && !forwards(0));
+	}
+	p.hold = 0;
+	r3g_feed(&p, 1);
+	assert(forwards(0));
+	/* mtk_stop() parks the GMAC on DROP: neither direction may touch it. */
+	regs[R3G_GDM1 / 4] |= BITS_GDM_ALL_FRC_P_DISCARD;
+	r3g_feed(&p, 0);
+	assert((regs[R3G_GDM1 / 4] & 0xffff) == BITS_GDM_ALL_FRC_P_DISCARD);
+	r3g_feed(&p, 1);
+	assert((regs[R3G_GDM1 / 4] & 0xffff) == BITS_GDM_ALL_FRC_P_DISCARD);
+}
+
 int main(void)
 {
 	unsigned int usable = 0;
-	for (u32 i=0; i<16384; i++)
-		usable += v1_usable(i,16384);
-	assert(usable == 16384-128*8-1);
-	assert(!v1_usable(115+128,8192) && !v1_usable(8192,8192));
-	struct v1_owner o = {0};
-	struct v1_ticket t = {42,2,4,9,2,1,6,1};
-	assert(!v1_begin(&o,1,1,1,4,8192,0));
-	assert(!v1_begin(&o,0,1,1,4,8192,0x4444));
-	assert(v1_begin(&o,0,1,1,4,8192,0));
-#define OK v1_accept(&o,&t,o.epoch,4,9,2,0,1,1)
-	assert(OK);
-	for (u32 f=1; f; f<<=1)
-		assert(!v1_accept(&o,&t,2,4,9,2,f,1,1));
-	assert(!v1_accept(&o,&t,2,4,9,2,0,0,1));
-	assert(!v1_accept(&o,&t,2,4,9,2,0,1,0));
-	assert(!v1_accept(&o,&t,2,4,9,3,0,1,1));
-	assert(!v1_revoke(&o,&t,43,2,erase) && OK);
-	o.ready=0;
-	assert(!OK);
-	assert(v1_begin(&o,0,1,1,4,8192,0) && !OK);
-	t.epoch=4;
-	assert(!v1_revoke(&o,&t,42,2,erase) && OK);
-	drained=1;
-	assert(v1_revoke(&o,&t,42,4,erase) && !OK);
-	t.live=1;
-	drained=0;
-	assert(!v1_revoke(&o,&t,42,4,erase) && !OK);
-	assert(!v1_begin(&o,0,1,1,4,8192,0));
+
+	_Static_assert(sizeof(struct foe_entry) == 80, "V1 entry size");
+	for (u32 i = 0; i < 16384; i++)
+		usable += v1_usable(i, 16384);
+	assert(usable == 16384 - 128 * 8 - 1);
+	assert(!v1_usable(115 + 128, 8192) && !v1_usable(8192, 8192));
+	/* Only WAN <-> LAN, and only within one even epoch. */
+	assert(r3g_candidate(2, 2, 1, 2) && r3g_candidate(2, 2, 3, 1));
+	assert(!r3g_candidate(2, 4, 1, 2) && !r3g_candidate(3, 3, 1, 2) && !r3g_candidate(2, 2, 2, 3));
+	encoding();
+	tuples();
+	erase();
+	feed();
+	puts("V1 encoding, tuple match, erase barrier and feed gating passed");
+	return 0;
 }

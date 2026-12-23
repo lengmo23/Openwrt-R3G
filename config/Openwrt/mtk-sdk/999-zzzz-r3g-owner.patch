@@ -1,0 +1,113 @@
+R3G: let the device tree hand the PPE to the vendor HNAT driver, signal it
+after FE DMA restarts, and tell it when a new nftables ruleset is live.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -4753,6 +4753,7 @@ static void mtk_pending_work(struct work_struct *work)
+ 	}
+ 
+ 	clear_bit(MTK_RESETTING, &eth->state);
++	blocking_notifier_call_chain(&r3g_fe_reset_chain, 2, eth);
+ 
+ 	mtk_wed_fe_reset_complete();
+ 
+@@ -5453,6 +5454,28 @@ static int mtk_sgmii_init(struct mtk_eth *eth)
+ 	return 0;
+ }
+ 
++/* An enabled vendor HNAT node pointing at this FE takes the PPE away from
++ * the native driver for this boot. There is no runtime handover.
++ */
++static bool mtk_vendor_ppe(struct mtk_eth *eth)
++{
++	struct device_node *np, *target;
++
++	if (eth->soc->offload_version != 1 || eth->soc->ppe_num != 1)
++		return false;
++	for_each_compatible_node(np, NULL, "mediatek,mtk-hnat_v1") {
++		if (!of_device_is_available(np))
++			continue;
++		target = of_parse_phandle(np, "mtketh-soc", 0);
++		of_node_put(target);
++		if (target == eth->dev->of_node) {
++			of_node_put(np);
++			return true;
++		}
++	}
++	return false;
++}
++
+ static int mtk_probe(struct platform_device *pdev)
+ {
+ 	struct resource *res = NULL, *res_sram;
+@@ -5467,6 +5490,19 @@ static int mtk_probe(struct platform_device *pdev)
+ 	eth->soc = of_device_get_match_data(&pdev->dev);
+ 
+ 	eth->dev = &pdev->dev;
++	/* Decided once, before any PPE register or table exists. */
++	if (mtk_vendor_ppe(eth)) {
++		struct mtk_soc_data *soc;
++
++		soc = devm_kmemdup(&pdev->dev, eth->soc, sizeof(*soc), GFP_KERNEL);
++		if (!soc)
++			return -ENOMEM;
++		soc->offload_version = 0;
++		soc->ppe_num = 0;
++		eth->soc = soc;
++		eth->r3g_vendor_ppe = true;
++		dev_info(&pdev->dev, "PPE left to the vendor HNAT driver\n");
++	}
+ 	eth->dma_dev = &pdev->dev;
+ 	eth->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(eth->base))
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -1373,6 +1373,7 @@ struct mtk_eth {
+ 	struct metadata_dst		*dsa_meta[MTK_MAX_DSA_PORTS];
+ 
+ 	struct mtk_ppe			*ppe[3];
++	bool				r3g_vendor_ppe;
+ 	struct rhashtable		flow_table;
+ 
+ 	struct bpf_prog			__rcu *prog;
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -23,6 +23,7 @@
+ #include <linux/mm.h>
+ #include <linux/rcupdate.h>
+ #include <net/net_namespace.h>
++#include <linux/notifier.h>
+ #include <net/netfilter/nf_queue.h>
+ #include <net/sock.h>
+ 
+@@ -36,6 +37,12 @@ struct static_key nf_hooks_needed[NFPROTO_NUMPROTO][NF_MAX_HOOKS];
+ EXPORT_SYMBOL(nf_hooks_needed);
+ #endif
+ 
++/* A new nftables ruleset is live. Forwarding state that bypasses the hooks
++ * must be dropped before the commit returns to user space.
++ */
++BLOCKING_NOTIFIER_HEAD(r3g_ruleset_chain);
++EXPORT_SYMBOL_GPL(r3g_ruleset_chain);
++
+ static DEFINE_MUTEX(nf_hook_mutex);
+ 
+ /* max hooks per family/hooknum */
+--- a/net/netfilter/nf_tables_api.c
++++ b/net/netfilter/nf_tables_api.c
+@@ -27,6 +27,7 @@
+ #define NFT_SET_MAX_ANONLEN 16
+ 
+ unsigned int nf_tables_net_id __read_mostly;
++extern struct blocking_notifier_head r3g_ruleset_chain;
+ 
+ static LIST_HEAD(nf_tables_expressions);
+ static LIST_HEAD(nf_tables_objects);
+@@ -10659,6 +10660,7 @@ static int nf_tables_commit(struct net *net, struct sk_buff *skb)
+ 
+ 	nft_set_commit_update(&set_update_list);
+ 
++	blocking_notifier_call_chain(&r3g_ruleset_chain, 0, net);
+ 	nft_commit_notify(net, NETLINK_CB(skb).portid);
+ 	nf_tables_gen_notify(net, skb, NFT_MSG_NEWGEN);
+ 	nf_tables_commit_audit_log(&adl, nft_base_seq(net));

@@ -1,0 +1,24 @@
+--- a/target/linux/ramips/dts/mt7621_xiaomi_mi-router-3g.dts
++++ b/target/linux/ramips/dts/mt7621_xiaomi_mi-router-3g.dts
+@@ -57,6 +57,21 @@
+ 			linux,default-trigger = "mt7530-0:02:1Gbps";
+ 		};
+ 	};
++
++	/* Gives the PPE to the vendor HNAT driver. Without its module, or with
++	 * status = "disabled" and the native driver, forwarding stays correct.
++	 */
++	hnat@1e100000 {
++		compatible = "mediatek,mtk-hnat_v1";
++		reg = <0x1e100000 0x3000>;
++		mtketh-soc = <&ethernet>;
++		mtketh-ppd = "eth0";
++		mtketh-wan = "wan";
++		mtketh-lan = "lan1";
++		mtketh-lan2 = "lan2";
++		mtketh-max-gmac = <1>;
++		mtketh-ppe-num = <1>;
++	};
+ };
+ 
+ &pcie {

@@ -23,6 +23,20 @@ grep -w r3g_fe_reset_chain "$k/Module.symvers"
 file "$eth/mtk_hnat/mtkhnat.ko"
 
 test -s "$eth/mtk_hnat/mtkhnat.ko"
+hnat_symbols="$GITHUB_WORKSPACE/build-logs/mtkhnat-symbols.log"
+"${compilers[0]%gcc}nm" -u "$eth/mtk_hnat/mtkhnat.ko" | tee "$hnat_symbols"
+for sym in r3g_ruleset_chain r3g_fe_reset_chain r3g_rx_epoch r3g_rx_users nf_register_net_hook dev_fill_forward_path; do
+    grep -w "$sym" "$hnat_symbols"
+done
+
+# The device tree decides who owns the PPE. Compile it and read the node back.
+dts=target/linux/ramips/dts
+dtb="$GITHUB_WORKSPACE/build-logs/mi-router-3g.dtb"
+"${compilers[0]}" -E -nostdinc -undef -D__DTS__ -x assembler-with-cpp -I "$dts" -I "$k/include" \
+    "$dts/mt7621_xiaomi_mi-router-3g.dts" | "$k/scripts/dtc/dtc" -I dts -O dtb -i "$dts" -o "$dtb" -
+test "$(fdtget "$dtb" /hnat@1e100000 compatible)" = mediatek,mtk-hnat_v1
+test "$(fdtget "$dtb" /hnat@1e100000 mtketh-soc)" = "$(fdtget "$dtb" /ethernet@1e100000 phandle)"
+
 test -s "$eth/mtk_hnat/r3g_watch.ko"
 file "$eth/mtk_hnat/r3g_watch.ko"
 "${compilers[0]%gcc}nm" -u "$eth/mtk_hnat/r3g_watch.ko" | tee "$GITHUB_WORKSPACE/build-logs/watch-symbols.log"
