@@ -1,22 +1,22 @@
 # OpenWrt R3G 25.12.7 migration build; based on P3TERX Actions-OpenWrt (MIT).
-name: OpenWrt 25.12.7 R3G
+name: R3G 25.12.7 LuCI RAM rescue
 
 on:
   workflow_dispatch:
   push:
-    branches: [migration/openwrt-25.12.7]
+    branches: [rescue/openwrt-25.12.7-initramfs]
 
 permissions:
   contents: read
 
 concurrency:
-  group: op251207-${{ github.ref }}
+  group: rescue-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   OPENWRT_TAG: v25.12.7
   OPENWRT_REF: 9b2171e9c4934faed2e074f9075c26686b55b505
-  SMALL_PACKAGE_REF: 2d75cb64aafb9ccd9ceba424d9aea3021255af83
+
   TZ: Asia/Shanghai
 
 jobs:
@@ -36,7 +36,7 @@ jobs:
       - name: Initialize runner and logs
         run: |
           mkdir -p "$GITHUB_WORKSPACE/build-logs"
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential clang flex bison gawk gcc-multilib g++-multilib gettext git \
@@ -58,64 +58,19 @@ jobs:
           git -C openwrt log -1 --format=fuller | tee "$GITHUB_WORKSPACE/build-logs/source.log"
           ln -s /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
-      - name: Pin third-party feed and update
+      - name: Install pinned official feeds
         run: |
           cd openwrt
-          printf '\nsrc-git smpackage https://github.com/kenzok8/small-package.git^%s\n' "$SMALL_PACKAGE_REF" >> feeds.conf.default
-          cp feeds.conf.default "$GITHUB_WORKSPACE/build-logs/feeds.conf.default"
-          ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
-          test "$(git -C feeds/smpackage rev-parse HEAD)" = "$SMALL_PACKAGE_REF"
-
-      - name: Apply optional Full Cone NAT port
-        run: |
-          cd openwrt
-          bash "$GITHUB_WORKSPACE/config/Openwrt/fullcone/apply.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/fullcone-port.log"
-
-      - name: Prepare Go variants and install feeds
-        run: |
-          cd openwrt
-          # Official 25.12.7 has Go 1.26 and Go 1.27.5 variants.
-          # Keep its pinned Xray, AdGuardHome, and sing-box recipes.
-          grep -E '^GO_VERSION_(MAJOR_MINOR|PATCH)' feeds/packages/lang/golang/golang1.27/Makefile
-          grep -E '^PKG_(VERSION|BUILD_DEPENDS)' feeds/packages/net/{xray-core,adguardhome,sing-box}/Makefile
-          # Pin the Go toolchain for third-party releases whose go.mod requires 1.27.
-          for pkg in hysteria v2dat; do
-            recipe="feeds/smpackage/$pkg/Makefile"
-            test -f "$recipe"
-            sed -i 's/^PKG_BUILD_DEPENDS:=golang\/host$/PKG_BUILD_DEPENDS:=golang1.27\/host/' "$recipe"
-            grep -Fx 'PKG_BUILD_DEPENDS:=golang1.27/host' "$recipe"
-          done
-          # Boost 1.90 has no separate boost-system runtime package (header-only).
-          # The pinned trojan-plus recipe compiles but its obsolete APK dependency blocks rootfs assembly.
-          recipe=feeds/smpackage/trojan-plus/Makefile
-          grep -F '+boost +boost-system +boost-program_options' "$recipe"
-          sed -i 's/+boost +boost-system +boost-program_options/+boost +boost-program_options/' "$recipe"
-          grep -F '+boost +boost-program_options' "$recipe"
-          if grep -Fq '+boost-system' "$recipe"; then exit 1; fi
-          rm -rf feeds/smpackage.tmp
-          ./scripts/feeds update -i smpackage
-          # Install the official feed packages first; do not force overrides.
-          ./scripts/feeds install -a -p packages 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install-packages.log"
-          ./scripts/feeds install -a -p luci 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install-luci.log"
-          ./scripts/feeds install -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
-
-      - name: Resolve migrated package configuration
-        run: |
-          cd openwrt
-          cp "$GITHUB_WORKSPACE/config/Openwrt/OP251207.config" .config
-          install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/OP251207-defaults.sh" files/etc/uci-defaults/99-r3g-defaults
-          make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/defconfig.log"
+          ./scripts/feeds update packages luci
+          test "$(git -C feeds/luci rev-parse HEAD)" = 4574ce50db23612dffab7edd4ea2c3ac4bdc72c6
+          test "$(git -C feeds/packages rev-parse HEAD)" = 68f46d5b72031fee03fb43cce1ec09899c4e7dc2
+          ./scripts/feeds install -a -p packages
+          ./scripts/feeds install -a -p luci
+          cp "$GITHUB_WORKSPACE/config/Openwrt/rescue.config" .config
+          make defconfig
+          grep -Fx CONFIG_TARGET_ROOTFS_INITRAMFS=y .config
+          grep -Fx CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y .config
           cp .config "$GITHUB_WORKSPACE/build-logs/resolved.config"
-          ./scripts/diffconfig.sh > "$GITHUB_WORKSPACE/build-logs/diffconfig"
-          comm -23 <(grep -E '^CONFIG_PACKAGE_.*=y$' "$GITHUB_WORKSPACE/config/Openwrt/OP251207.config" | sort) \
-                   <(grep -E '^CONFIG_PACKAGE_.*=y$' .config | sort) | tee "$GITHUB_WORKSPACE/build-logs/unresolved-options.txt"
-          grep -Fx 'CONFIG_TARGET_ramips_mt7621_DEVICE_xiaomi_mi-router-3g=y' .config
-          for pkg in apk-mbedtls luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone; do
-            if ! grep -Fx "CONFIG_PACKAGE_$pkg=y" .config; then
-              echo "::error::Required migration package not selected: $pkg"
-              exit 1
-            fi
-          done
 
       - name: Download sources
         run: |
@@ -129,46 +84,50 @@ jobs:
           # Capture the actual compiler error in the first attempt; do not restart the whole build.
           make -j"$(nproc)" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/compile-verbose.log"
 
-      - name: Verify R3G firmware and manifest
+      - name: Verify RAM kernel and rescue packages
         run: |
-          grep -Fx 'CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y' openwrt/build_dir/target-mipsel_24kc_musl/linux-ramips_mt7621/linux-*/.config
-          cd openwrt/bin/targets/ramips/mt7621
-          shopt -s nullglob
-          images=(*xiaomi_mi-router-3g-squashfs-sysupgrade.bin)
-          manifests=(*xiaomi_mi-router-3g.manifest)
-          test "${#images[@]}" -eq 1
-          test "${#manifests[@]}" -eq 1
-          test -s "${images[0]}"
-          sha256sum "${images[0]}" | tee "$GITHUB_WORKSPACE/build-logs/sysupgrade.sha256"
-          cp "${manifests[0]}" "$GITHUB_WORKSPACE/build-logs/firmware.manifest"
-          for pkg in luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns xray-core adguardhome mosdns sing-box hysteria wireguard-tools kmod-nft-fullcone; do
-            if ! grep -Eq "^${pkg}[[:space:]]" "${manifests[0]}"; then
-              echo "::error::Required package missing from firmware: $pkg"
-              exit 1
-            fi
+          cd openwrt
+          root=(build_dir/target-mipsel_*/root-ramips)
+          for f in sbin/sysupgrade lib/upgrade/nand.sh lib/upgrade/platform.sh; do
+            test -s "${root[0]}/$f"
           done
-
-      - name: Check space usage
-        if: always()
-        run: df -hT
-
-      - name: Upload migration diagnostics
-        if: always()
-        uses: actions/upload-artifact@v6
+          out="$GITHUB_WORKSPACE/rescue"
+          mkdir "$out"
+          cp .config "$out/resolved.config"
+          cd bin/targets/ramips/mt7621
+          img=(*-xiaomi_mi-router-3g-initramfs-kernel.bin)
+          mf=(*-xiaomi_mi-router-3g.manifest)
+          test "${#img[@]}" = 1
+          test "${#mf[@]}" = 1
+          for p in luci-base luci-mod-system luci-theme-bootstrap uhttpd rpcd firewall4 dnsmasq ubi-utils fwtool mtd; do
+            grep -E "^${p}[[:space:]]" "$mf"
+          done
+          if grep -E '^(kmod-usb3|kmod-usb-storage|kmod-nft-fullcone|sing-box|xray-core|adguardhome|luci-app-passwall)[[:space:]]' "$mf"; then exit 1; fi
+          python3 - "$img" <<'PY'
+          import pathlib, struct, sys, zlib
+          data = pathlib.Path(sys.argv[1]).read_bytes()
+          magic, crc, _, size, load, entry, payload, os, arch, kind, comp = struct.unpack(">7I4B",data[:32])
+          assert magic == 0x27051956 and (os,arch,kind,comp) == (5,5,2,0)
+          assert size == len(data)-64 and size > 0
+          assert zlib.crc32(data[:4]+bytes(4)+data[8:64]) == crc
+          assert zlib.crc32(data[64:]) == payload
+          print(f"RAM only: {len(data)} bytes, load {load:#x}, entry {entry:#x}")
+          PY
+          cp "$img" "$mf" "$out/"
+          cd "$out"
+          sha256sum *.bin *.manifest resolved.config > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          stat -c '%n %s bytes' *.bin >> "$GITHUB_STEP_SUMMARY"
+          cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
         with:
-          name: R3G-25.12.7-logs-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build-logs/
-          retention-days: 30
-          if-no-files-found: warn
-
-      - name: Upload R3G test firmware (no Release)
-        if: success()
-        uses: actions/upload-artifact@v6
-        with:
-          name: R3G-25.12.7-test-${{ github.run_id }}
-          path: |
-            openwrt/bin/targets/ramips/mt7621/*xiaomi_mi-router-3g-*.bin
-            openwrt/bin/targets/ramips/mt7621/*xiaomi_mi-router-3g.manifest
-            openwrt/bin/targets/ramips/mt7621/sha256sums
+          name: R3G-25.12.7-LuCI-initramfs-${{ github.run_id }}
+          path: rescue/
           if-no-files-found: error
+          retention-days: 30
+      - uses: actions/upload-artifact@v6
+        if: failure()
+        with:
+          name: rescue-diagnostics-${{ github.run_id }}
+          path: build-logs/
           retention-days: 14
