@@ -1,0 +1,109 @@
+--- a/net/Kconfig
++++ b/net/Kconfig
+@@ -66,4 +66,5 @@
+ config SKB_EXTENSIONS
+ 	bool
++	default y if SOC_MT7621
+ 
+ config NET_DEVMEM
+--- a/include/linux/skbuff.h
++++ b/include/linux/skbuff.h
+@@ -4947,7 +4947,16 @@
+ #if IS_ENABLED(CONFIG_MCTP_FLOWS)
+ 	SKB_EXT_MCTP,
+ #endif
++	SKB_EXT_R3G_RX,
+ 	SKB_EXT_NUM, /* must be last */
++};
++
++struct r3g_rx_snapshot {
++	u32 rxd4;
++	u32 epoch;
++	int conduit;
++	u8 ingress;
++	u8 reserved[3];
+ };
+ 
+ /**
+--- a/net/core/skbuff.c
++++ b/net/core/skbuff.c
+@@ -5110,6 +5110,7 @@
+ #define SKB_EXT_CHUNKSIZEOF(x)	(ALIGN((sizeof(x)), SKB_EXT_ALIGN_VALUE) / SKB_EXT_ALIGN_VALUE)
+ 
+ static const u8 skb_ext_type_len[] = {
++	[SKB_EXT_R3G_RX] = SKB_EXT_CHUNKSIZEOF(struct r3g_rx_snapshot),
+ #if IS_ENABLED(CONFIG_BRIDGE_NETFILTER)
+ 	[SKB_EXT_BRIDGE_NF] = SKB_EXT_CHUNKSIZEOF(struct nf_bridge_info),
+ #endif
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -2366,6 +2366,14 @@
+ 	return act;
+ }
+ 
++/* Only the optional observer requests snapshots. Never use skb->cb,
++ * headroom, mark or dst for private HNAT state.
++ */
++atomic_t r3g_rx_users = ATOMIC_INIT(0);
++EXPORT_SYMBOL_GPL(r3g_rx_users);
++atomic_t r3g_rx_epoch = ATOMIC_INIT(2);
++EXPORT_SYMBOL_GPL(r3g_rx_epoch);
++
+ static int mtk_poll_rx(struct napi_struct *napi, int budget,
+ 		       struct mtk_eth *eth)
+ {
+@@ -2542,8 +2550,27 @@
+ 			unsigned int port = RX_DMA_VPID(trxd.rxd3) & GENMASK(2, 0);
+ 
+ 			if (port < ARRAY_SIZE(eth->dsa_meta) &&
+-			    eth->dsa_meta[port])
++			    eth->dsa_meta[port]) {
+ 				skb_dst_set_noref(skb, &eth->dsa_meta[port]->dst);
++				if (unlikely(atomic_read(&r3g_rx_users)) &&
++				    reason == MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED &&
++				    hash != MTK_RXD4_FOE_ENTRY && hash < MTK_PPE_ENTRIES &&
++				    port >= 1 && port <= 3 && netdev == eth->netdev[0]) {
++					struct r3g_rx_snapshot *rx;
++					u32 epoch = atomic_read(&r3g_rx_epoch);
++
++					if (!(epoch & 1) && !test_bit(MTK_RESETTING, &eth->state)) {
++						rx = skb_ext_add(skb, SKB_EXT_R3G_RX);
++						if (rx)
++							*rx = (struct r3g_rx_snapshot) {
++								.rxd4 = trxd.rxd4,
++								.epoch = epoch,
++								.conduit = netdev->ifindex,
++								.ingress = port,
++							};
++					}
++				}
++			}
+ 		}
+ 
+ 		if (reason == MTK_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+@@ -4666,6 +4693,7 @@
+ 
+ 	rtnl_lock();
+ 	set_bit(MTK_RESETTING, &eth->state);
++	atomic_or(1, &r3g_rx_epoch);
+ 	blocking_notifier_call_chain(&r3g_fe_reset_chain, 0, eth);
+ 
+ 	mtk_hw_dump(eth);
+@@ -4691,10 +4719,13 @@
+ 	if (eth->dev->pins)
+ 		pinctrl_select_state(eth->dev->pins->p,
+ 				     eth->dev->pins->default_state);
+-	if (!mtk_hw_init(eth, true) &&
+-	    notifier_to_errno(blocking_notifier_call_chain(
+-		    &r3g_fe_reset_chain, 1, eth)))
+-		dev_warn(eth->dev, "HNAT reset failed, retain software forwarding\n");
++	if (!mtk_hw_init(eth, true)) {
++		if (notifier_to_errno(blocking_notifier_call_chain(
++			    &r3g_fe_reset_chain, 1, eth)))
++			dev_warn(eth->dev, "HNAT reset failed, retain software forwarding\n");
++		else
++			atomic_inc(&r3g_rx_epoch);
++	}
+ 
+ 	/* restart DMA and enable IRQs */
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {

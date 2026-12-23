@@ -25,9 +25,24 @@ for f in Makefile hnat{,_nf_hook,_debugfs,_mcast,_stag,_api}.c {hnat,hnat_mcast,
     sha256sum "$eth/mtk_hnat/$f"
 done
 patch --batch --forward --fuzz=0 -d "$eth/mtk_hnat" -p1 < "$src/mt7621-v1.patch"
-cp "$src/port.h" "$eth/mtk_hnat/"
+cp "$src"/{port.h,rx_policy.h,r3g_watch.c} "$eth/mtk_hnat/"
+printf '\nobj-m += r3g_watch.o\n' >> "$eth/mtk_hnat/Makefile"
+for flag in SKB_EXTENSIONS NET_DSA NET_DSA_TAG_MTK; do
+    grep -Fx "CONFIG_$flag=y" "$k/.config"
+done
+for sym in r3g_rx_users r3g_rx_epoch; do
+    grep -w "$sym" "$k/Module.symvers"
+done
 patch --batch --forward --fuzz=0 -d "$eth/mtk_hnat" -p1 < "$src/wired-path.patch"
 grep -w r3g_fe_reset_chain "$k/Module.symvers"
 # External Kbuild only. No change to the kernel config, module installation or images.
 "${build[@]}" -k -j2 M="$eth/mtk_hnat" CONFIG_NET_MEDIATEK_HNAT=m modules
 file "$eth/mtk_hnat/mtkhnat.ko"
+
+test -s "$eth/mtk_hnat/mtkhnat.ko"
+test -s "$eth/mtk_hnat/r3g_watch.ko"
+file "$eth/mtk_hnat/r3g_watch.ko"
+"${compilers[0]%gcc}nm" -u "$eth/mtk_hnat/r3g_watch.ko" | tee "$GITHUB_WORKSPACE/build-logs/watch-symbols.log"
+for sym in r3g_rx_users r3g_rx_epoch dev_fill_forward_path nf_register_net_hook; do
+    grep -w "$sym" "$GITHUB_WORKSPACE/build-logs/watch-symbols.log"
+done

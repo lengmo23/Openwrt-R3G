@@ -37,7 +37,7 @@ struct net_device { int dummy; };
 #define RX_DMA_GET_SPORT(x) (((x) >> 19) & 7)
 #define RX_DMA_SPECIAL_TAG (1U << 22)
 """
-    for name in ("wired.c", "cases.h"):
+    for name in ("wired.c", "rx_policy.h", "cases.h"):
         code += Path(__file__).with_name(name).read_text()
     code += """
 _Static_assert(MAX_PPE_NUM == 1 && sizeof(struct foe_entry) == 80, "NETSYS V1");
@@ -65,6 +65,15 @@ int main(void) {
     s.num_paths = 2;
     s.path[0].type = DEV_PATH_BRIDGE;
     if (r3g_wired_port(&s, &mac)) return 4;
+    for (int in = -1; in <= 7; in++)
+        for (int out = -1; out <= 7; out++) {
+            int valid = (in == 1 && out >= 2 && out <= 3) ||
+                        (out == 1 && in >= 2 && in <= 3);
+            if (r3g_candidate(2, 2, in, out) != valid ||
+                r3g_candidate(2, 3, in, out) ||
+                r3g_candidate(3, 3, in, out) ||
+                r3g_candidate(2, 4, in, out)) return 18;
+        }
     struct net_device bridge = {0};
     return r3g_cases(&bridge, &user, &mac);
 }

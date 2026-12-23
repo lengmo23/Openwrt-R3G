@@ -133,3 +133,27 @@ DMA restart. The SDK listener quiesces hooks and invokes warm init.
 The stock PPE ownership veto remains mandatory. No SDK probe, datapath
 or reset sequence has been validated on hardware. Do not deploy this
 kernel or its modules. RX metadata transfer is still a separate test.
+
+## Passive RX to postrouting diagnostic
+
+Run 51378187064 linked adapter.ko and mtkhnat.ko for MIPS32r2. The new
+r3g_watch.ko is an independent, opt-in observer. CI only compiles it.
+It never registers an SDK hardware owner, writes FOE entries, changes
+firewall verdicts or enables flow offload. The native owner stays active.
+
+The experimental kernel adds an skb extension and must be rebuilt with
+all dependent modules. Never mix these objects with a stock kernel.
+The RX tap is gated by observer registration, V1 DSA metadata and the
+unbind rate threshold. RXD4 describes the GMAC, the stripped DSA tag
+identifies the physical ingress port. The module reads SDK V1 fields
+individually and never overlays skb headroom. Reset marks the epoch odd
+until FE and notifier recovery succeed. A missing snapshot or changed
+epoch cannot qualify. No flow index is dereferenced.
+
+At IPv4 postrouting the observer counts a restricted set of confirmed,
+assured flows between WAN and LAN using existing ARP records and the
+kernel forwarding path. All outcomes return NF_ACCEPT to the next hook.
+The counts can include clones and cannot authorize binding or establish
+firewall compatibility. Untagged hardware metadata, GRO behavior and
+reset races still require hardware testing. Future binding requires
+explicit firewall authorization, revocation, and exclusive PPE ownership.
