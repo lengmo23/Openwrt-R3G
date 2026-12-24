@@ -476,7 +476,7 @@ separate artifacts with the frequency in every file name, 1000 MHz (`OC1000`) an
 ## Full firmware and forwarding acceleration
 
 The workflow builds the package set of the 25.12.7 firmware (`bbd54d1`), with
-Full Cone NAT available and off, iPhone pairing tools, and the HNAT module. Two
+Full Cone NAT (IPv4, and IPv6 with NAT66) available and off, iPhone pairing tools, and the HNAT module. Two
 images: 880 MHz and 1100 MHz. No 1000 MHz image and no initramfs any more.
 
 LuCI, Network > Firewall, "Forwarding acceleration" replaces the flow offloading

@@ -1,6 +1,6 @@
 # Full Cone NAT test port for OpenWrt 25.12.7
 
-This is an opt-in IPv4 UDP Full Cone NAT port for the standard `wan` masquerading zone; it does not turn on Full Cone NAT for other zones, NAT66, or zones with source/destination masquerade restrictions. The kernel module alone is not sufficient: libnftnl, nftables, firewall4 and LuCI must agree.
+This is an opt-in IPv4 UDP Full Cone NAT port for the standard `wan` masquerading zone; it does not turn on Full Cone NAT for other zones or zones with source/destination masquerade restrictions. A separate option, `fullcone6`, does the same for IPv6 UDP and only acts while `masq6` (NAT66) is on for `wan`. Both are off by default. The kernel module alone is not sufficient: libnftnl, nftables, firewall4 and LuCI must agree.
 
 Sources:
 - [ImmortalWrt v25.12.2](https://github.com/immortalwrt/immortalwrt/tree/v25.12.2): fullconenat-nft recipe and kernel 6.12 compatibility patch, libnftnl and nftables expression patches.

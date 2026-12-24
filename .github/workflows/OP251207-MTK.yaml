@@ -201,8 +201,10 @@ jobs:
           test -L "$tree/etc/rc.d/S19firewall"
           grep -F "option mode 'software'" "$tree/etc/config/r3g_accel"
           grep -q r3g_accel "$tree/www/luci-static/resources/view/firewall/zones.js"
+          grep -q fullcone6 "$tree/www/luci-static/resources/view/firewall/zones.js"
+          grep -q 'meta nfproto ipv6 meta l4proto udp fullcone' "$tree/usr/share/firewall4/templates/ruleset.uc"
           grep -aq 转发加速 "$tree/usr/lib/lua/luci/i18n/firewall.zh-cn.lmo"
-          if grep -E "option (fullcone|flow_offloading(_hw)?) '?1" "$tree/etc/config/firewall"; then exit 1; fi
+          if grep -E "option (fullcone6?|flow_offloading(_hw)?) '?1" "$tree/etc/config/firewall"; then exit 1; fi
           # Only r3g-accel loads the module, after its crash check.
           if grep -rq mtkhnat "$tree/etc/modules.d" "$tree/etc/modules-boot.d" 2>/dev/null; then exit 1; fi
           test "$(stat -c %a "$tree/etc/shadow")" = 600
