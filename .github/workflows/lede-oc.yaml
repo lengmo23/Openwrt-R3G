@@ -25,7 +25,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mhz: [1000, 1100]
+        mhz: [1100]
     env:
       CPU_MHZ: ${{ matrix.mhz }}
     defaults:

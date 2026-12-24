@@ -1,0 +1,18 @@
+#!/bin/sh
+# mtkhnat always forwards on this board and LuCI offers no other mode. A value of 3
+# from an older configuration keeps firewall4 from loading any rule.
+uci -q set firewall.@defaults[0].flow_offloading=0
+uci -q delete firewall.@defaults[0].flow_offloading_hw
+
+# The vendor Ethernet driver does not get its factory address and invents one per boot.
+. /lib/functions/system.sh
+lan=$(mtd_get_mac_binary factory 0xe006)
+wan=$(mtd_get_mac_binary factory 0xe000)
+bridge=$(uci -q show network | sed -n "s/^network\.\(.*\)\.name='br-lan'$/\1/p")
+[ -z "$lan" ] || [ -z "$bridge" ] || uci set "network.$bridge.macaddr=$lan"
+[ -z "$wan" ] || uci -q batch <<-EOF
+	set network.wan_dev=device
+	set network.wan_dev.name=eth0.2
+	set network.wan_dev.macaddr=$wan
+EOF
+exit 0

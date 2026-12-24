@@ -16,7 +16,11 @@ CI 检查 defconfig、缺失依赖和 TLS 冲突，再下载源码、准备内�
 
 原生 kmod-mediatek-hnat 自动探测 mtkhnat，驱动 probe 启动 HNAT V1 和 hooks。此路径独立于 nft flowtable。上游 firewall4 补丁默认打开软件和硬件流卸载及 IPv4 fullcone，IPv6 fullcone 关闭。模式 1 为启用伪装的区域生成 nft fullcone 规则，运行检查失败时回退。实验构建将这些开关全部置零，保留 nft-fullcone 模块。模块存在不证明加速命中或 NAT1 成立。
 
-上游 30-mt7621-hnat.conf 对整个网络命名空间设置 tcp_be_liberal=1，放宽 TCP 窗口检查。实验恢复为 0，减少接受异常报文的风险。硬件转发使 conntrack 可能漏看报文，严格检查可能导致 TCP 吞吐下降，见上游 README.tx180x-uboot-mod.md 的其他机型记录。R3G 尚需独立验证。
+HNAT 固定开启，防火墙页面不再显示“路由/NAT 卸载”。上游页面的 MediaTek HNAT 选项写入 flow_offloading=3，而 firewall4 只接受 0 和 1，会导致规则全部不加载。99-r3g-hnat 在刷机后首次启动时将该值归零。
+
+保留上游 30-mt7621-hnat.conf 的 tcp_be_liberal=1。2026-12-24 在 R3G 上实测，设为 0 时 HNAT 连接的后续报文被判为 INVALID 并丢弃，网页卡顿，改为 1 后丢弃停止。
+
+厂商以太网驱动未取到 factory 中的 MAC，每次启动随机生成。99-r3g-hnat 从 factory 0xe006 和 0xe000 读取地址，写入 br-lan 和 eth0.2。
 
 ## 首次使用
 
