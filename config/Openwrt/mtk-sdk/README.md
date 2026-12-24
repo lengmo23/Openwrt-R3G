@@ -1,9 +1,9 @@
 # R3G MTK SDK experiment — compatibility preflight
 
-The sections are in chronological order. The current design is the last one,
-"Vendor-owned plain IPv4 path". The workflow now builds only its bench
-configuration, without the small-package feed and Full Cone. Earlier statements that the native driver
-always owns the PPE describe earlier revisions.
+The sections are in chronological order. The current state is "Vendor-owned
+plain IPv4 path" plus the last section, "Full firmware and forwarding
+acceleration", which replaces the bench image. Earlier statements that the
+native driver always owns the PPE describe earlier revisions.
 
 This branch is isolated from the verified OpenWrt 25.12.7 + Full Cone NAT build
 (`bbd54d19c8ea358c8e272ce693c67131b11b218f`). No MTK firmware has been produced.
@@ -472,3 +472,33 @@ separate artifacts with the frequency in every file name, 1000 MHz (`OC1000`) an
   sysupgrade to the stock image without keeping settings also works.
 - Test HNAT on the stock image first. Then start at 1000 MHz and run an hour of
   traffic and CPU load before trusting it.
+
+## Full firmware and forwarding acceleration
+
+The workflow builds the package set of the 25.12.7 firmware (`bbd54d1`), with
+Full Cone NAT available and off, iPhone pairing tools, and the HNAT module. Two
+images: 880 MHz and 1100 MHz. No 1000 MHz image and no initramfs any more.
+
+LuCI, Network > Firewall, "Forwarding acceleration" replaces the flow offloading
+selector. `/etc/config/r3g_accel` stores it and `/etc/init.d/r3g-accel` applies it:
+
+| `mode` | Forwarding |
+|---|---|
+| `standard` | plain software path |
+| `software` (default) | nftables flowtable |
+| `mtk` | `mtkhnat`; options `wifi` (on) and `wifi_up` (off) |
+
+- The service owns `flow_offloading` and `flow_offloading_hw` in the firewall
+  config. Both are 0 before `mtkhnat` loads, because it skips connections that a
+  flowtable took over.
+- It loads `mtkhnat` once eth0 is up, also at boot. Before that it writes
+  `/etc/r3g-accel.pending`, and removes it after five minutes or an orderly
+  shutdown. A boot that finds the file switches to `software` and LuCI says so.
+  Cutting the power within those five minutes looks the same. A crash later than
+  that is not caught.
+- `ubus call r3g_accel status` reports what forwards packets now.
+
+On hardware so far (1100 MHz bench image, module loaded by hand): wired download
+about 900 Mbit/s with an idle CPU; 5 GHz download about 390 to 470 Mbit/s with
+less CPU load than without. Not tested: upload, PPPoE, long runs, the service
+above, and HNAT together with Full Cone NAT or the proxies.

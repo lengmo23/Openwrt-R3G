@@ -1,5 +1,5 @@
 # OpenWrt R3G 25.12.7 migration build; based on P3TERX Actions-OpenWrt (MIT).
-name: R3G MTK SDK HNAT bench image
+name: R3G full firmware with MTK HNAT
 
 on:
   workflow_dispatch:
@@ -16,6 +16,7 @@ concurrency:
 env:
   OPENWRT_TAG: v25.12.7
   OPENWRT_REF: 9b2171e9c4934faed2e074f9075c26686b55b505
+  SMALL_PACKAGE_REF: 2d75cb64aafb9ccd9ceba424d9aea3021255af83
   TZ: Asia/Shanghai
 
 jobs:
@@ -23,11 +24,11 @@ jobs:
     name: R3G ${{ matrix.mhz }} MHz
     runs-on: ubuntu-24.04
     timeout-minutes: 360
-    # 880 is stock. The others change nothing but the CPU clock.
+    # 880 is stock. 1100 changes nothing but the CPU clock.
     strategy:
       fail-fast: false
       matrix:
-        mhz: [880, 1000, 1100]
+        mhz: [880, 1100]
     env:
       MHZ: ${{ matrix.mhz }}
     defaults:
@@ -43,6 +44,7 @@ jobs:
       - name: Initialize runner and logs
         run: |
           mkdir -p "$GITHUB_WORKSPACE/build-logs"
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential clang flex bison gawk gcc-multilib g++-multilib gettext git \
@@ -64,25 +66,56 @@ jobs:
           git -C openwrt log -1 --format=fuller | tee "$GITHUB_WORKSPACE/build-logs/source.log"
           ln -s /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
-      # Bench image only: no proxies or Full Cone, Wi-Fi with the open mt76. The full package set
-      # stays on migration/openwrt-25.12.7 until the takeover passed on hardware.
-      - name: Install pinned official feeds and resolve bench configuration
+      # The package set and feed fixes of migration/openwrt-25.12.7 at bbd54d1.
+      - name: Pin feeds, apply Full Cone NAT and the acceleration page
         run: |
           cd openwrt
-          ./scripts/feeds update packages luci 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
+          src="$GITHUB_WORKSPACE/config/Openwrt"
+          printf '\nsrc-git smpackage https://github.com/kenzok8/small-package.git^%s\n' "$SMALL_PACKAGE_REF" >> feeds.conf.default
+          cp feeds.conf.default "$GITHUB_WORKSPACE/build-logs/feeds.conf.default"
+          ./scripts/feeds update -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-update.log"
           test "$(git -C feeds/packages rev-parse HEAD)" = 68f46d5b72031fee03fb43cce1ec09899c4e7dc2
-          test "$(git -C feeds/luci rev-parse HEAD)" = 4574ce50db23612dffab7edd4ea2c3ac4bdc72c6
-          { ./scripts/feeds install -a -p packages; ./scripts/feeds install -a -p luci; } 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
-          cp -a "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/package/r3g-hnat" package/kernel/
-          cp "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" .config
-          install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/OP251207-defaults.sh" files/etc/uci-defaults/99-r3g-defaults
-          install -Dm755 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/99-r3g-bench" files/etc/uci-defaults/99-r3g-bench
-          install -Dm644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/99-r3g-wifi" files/etc/board.d/99-r3g-wifi
+          test "$(git -C feeds/smpackage rev-parse HEAD)" = "$SMALL_PACKAGE_REF"
+          # Checks the OpenWrt and LuCI commits.
+          bash "$src/fullcone/apply.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/fullcone-port.log"
+          patch -d feeds/luci --batch --forward --fuzz=0 -p1 < "$src/mtk-sdk/luci-accel.patch"
+
+      - name: Prepare Go variants and install feeds
+        run: |
+          cd openwrt
+          # Third-party releases whose go.mod requires Go 1.27.
+          for pkg in hysteria v2dat; do
+            recipe="feeds/smpackage/$pkg/Makefile"
+            sed -i 's/^PKG_BUILD_DEPENDS:=golang\/host$/PKG_BUILD_DEPENDS:=golang1.27\/host/' "$recipe"
+            grep -Fx 'PKG_BUILD_DEPENDS:=golang1.27/host' "$recipe"
+          done
+          # Boost 1.90 has no boost-system runtime package.
+          recipe=feeds/smpackage/trojan-plus/Makefile
+          sed -i 's/+boost +boost-system +boost-program_options/+boost +boost-program_options/' "$recipe"
+          grep -F '+boost +boost-program_options' "$recipe"
+          if grep -Fq '+boost-system' "$recipe"; then exit 1; fi
+          rm -rf feeds/smpackage.tmp
+          ./scripts/feeds update -i smpackage
+          # Official packages first; do not force overrides.
+          { ./scripts/feeds install -a -p packages; ./scripts/feeds install -a -p luci; ./scripts/feeds install -a; } 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/feeds-install.log"
+
+      - name: Resolve configuration and download sources
+        run: |
+          cd openwrt
+          src="$GITHUB_WORKSPACE/config/Openwrt"
+          cp -a "$src/mtk-sdk/package/r3g-hnat" package/kernel/
+          cp -a "$src/mtk-sdk/package/r3g-accel" package/network/config/
+          cp "$src/OP251207.config" .config
+          install -Dm755 "$src/OP251207-defaults.sh" files/etc/uci-defaults/99-r3g-defaults
+          install -Dm755 "$src/mtk-sdk/99-r3g-bench" files/etc/uci-defaults/99-r3g-bench
+          install -Dm644 "$src/mtk-sdk/99-r3g-wifi" files/etc/board.d/99-r3g-wifi
           make defconfig 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/defconfig.log"
           cp .config "$GITHUB_WORKSPACE/build-logs/resolved.config"
-          grep '=y$' "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/bench.config" | while read -r opt; do
-            grep -Fx "$opt" .config || { echo "::error::Not selected: $opt"; exit 1; }
-          done
+          comm -23 <(grep '=y$' "$src/OP251207.config" | sort) <(sort .config) | tee "$GITHUB_WORKSPACE/build-logs/unresolved-options.txt"
+          if [ -s "$GITHUB_WORKSPACE/build-logs/unresolved-options.txt" ]; then echo "::error::Options not selected"; exit 1; fi
+          if grep -Fx CONFIG_TARGET_ROOTFS_INITRAMFS=y .config; then exit 1; fi
+          make download -j8 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/download.log"
+          df -hT
 
       - name: Preflight pinned SDK and kernel patches
         run: |
@@ -97,13 +130,7 @@ jobs:
       - name: Build clean R3G toolchain and kernel
         run: |
           cd openwrt
-          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-r3g-reset.patch" target/linux/ramips/patches-6.12/
-          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-z-r3g-rx.patch" target/linux/ramips/patches-6.12/
-          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zz-r3g-flow.patch" target/linux/ramips/patches-6.12/
-          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzz-r3g-index.patch" target/linux/ramips/patches-6.12/
-          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzz-r3g-owner.patch" target/linux/ramips/patches-6.12/
-          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzzz-r3g-wifi.patch" target/linux/ramips/patches-6.12/
-          install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzzzz-r3g-ppp.patch" target/linux/ramips/patches-6.12/
+          install -m644 "$GITHUB_WORKSPACE"/config/Openwrt/mtk-sdk/999-*.patch target/linux/ramips/patches-6.12/
           if [ "$MHZ" != 880 ]; then
             oc=target/linux/ramips/patches-6.12/999-zzzzzzz-r3g-overclock.patch
             sed "s/^+#define R3G_CPU_MHZ\t1000$/+#define R3G_CPU_MHZ\t$MHZ/" "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/cpu-overclock.patch" > "$oc"
@@ -145,24 +172,38 @@ jobs:
           (pathlib.Path(os.environ["RUNNER_TEMP"])/"root.hash").write_text(digest+"\n")
           PY
 
-      - name: Assemble bench images
+      - name: Build packages and images
         run: |
           cd openwrt
           make -j"$(nproc)" V=s 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/image.log"
 
-      - name: Verify bench images
+      - name: Verify images
         run: |
           cd openwrt
           root=(build_dir/target-mipsel_*/root-ramips)
           tree="${root[0]}"
           mod=("$tree"/lib/modules/*/mtkhnat.ko)
           test -s "${mod[0]}"
-          # Chinese LuCI with its firmware upgrade page and what sysupgrade needs.
+          grep -Fx CONFIG_NF_CONNTRACK_CHAIN_EVENTS=y build_dir/target-mipsel_*/linux-ramips_mt7621/linux-6.12.*/.config
+          # Chinese LuCI, what sysupgrade needs, the acceleration switch and iPhone pairing.
           for f in usr/lib/lua/luci/i18n/base.zh-cn.lmo www/luci-static/resources/view/system/flash.js \
-                   etc/uci-defaults/99-r3g-bench etc/board.d/99-r3g-wifi sbin/sysupgrade lib/upgrade/nand.sh lib/upgrade/platform.sh; do
-            test -s "$tree/$f"
+                   etc/uci-defaults/99-r3g-bench etc/board.d/99-r3g-wifi sbin/sysupgrade lib/upgrade/nand.sh lib/upgrade/platform.sh \
+                   etc/config/r3g_accel usr/share/rpcd/acl.d/r3g-accel.json usr/lib/lua/luci/i18n/firewall.zh-cn.lmo \
+                   usr/sbin/usbmuxd usr/bin/idevicepair etc/init.d/usbmuxd etc/hotplug.d/usb/40-usbmuxd; do
+            test -s "$tree/$f" || { echo "::error::Missing file: $f"; exit 1; }
           done
-          # Step 1 of the bench plan needs a boot without the module.
+          for f in etc/init.d/r3g-accel usr/libexec/r3g-accel-load usr/libexec/rpcd/r3g_accel; do
+            test -x "$tree/$f"
+            sh -n "$tree/$f"
+          done
+          # Before the firewall, which reads what it writes.
+          test -L "$tree/etc/rc.d/S18r3g-accel"
+          test -L "$tree/etc/rc.d/S19firewall"
+          grep -F "option mode 'software'" "$tree/etc/config/r3g_accel"
+          grep -q r3g_accel "$tree/www/luci-static/resources/view/firewall/zones.js"
+          grep -aq 转发加速 "$tree/usr/lib/lua/luci/i18n/firewall.zh-cn.lmo"
+          if grep -E "option (fullcone|flow_offloading(_hw)?) '?1" "$tree/etc/config/firewall"; then exit 1; fi
+          # Only r3g-accel loads the module, after its crash check.
           if grep -rq mtkhnat "$tree/etc/modules.d" "$tree/etc/modules-boot.d" 2>/dev/null; then exit 1; fi
           test "$(stat -c %a "$tree/etc/shadow")" = 600
           awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"
@@ -177,15 +218,16 @@ jobs:
           test -s "${vmlinux[0]}"
           clock=$(grep -aoE 'r3g: CPU overclocked to [0-9]+ MHz' "${vmlinux[0]}" || true)
           if [ "$MHZ" = 880 ]; then test -z "$clock"; else test "$clock" = "r3g: CPU overclocked to $MHZ MHz"; fi
-          out="$GITHUB_WORKSPACE/bench"
+          out="$GITHUB_WORKSPACE/firmware"
           mkdir "$out"
           cp .config "$out/resolved.config"
           cd bin/targets/ramips/mt7621
-          img=(*-xiaomi_mi-router-3g-initramfs-kernel.bin)
+          img=(*-xiaomi_mi-router-3g-squashfs-sysupgrade.bin)
           mf=(*-xiaomi_mi-router-3g.manifest)
           test "${#img[@]}" = 1
           test "${#mf[@]}" = 1
-          base="${img[0]%-initramfs-kernel.bin}-squashfs"
+          base="${img[0]%-sysupgrade.bin}"
+          if compgen -G '*initramfs*'; then exit 1; fi
           for p in kernel1 rootfs0 sysupgrade; do test -s "$base-$p.bin"; done
           # The kernel1 partition is 4 MiB. sysupgrade must carry that same kernel.
           test "$(stat -c %s "$base-kernel1.bin")" -le 4194304
@@ -194,10 +236,14 @@ jobs:
           test "$(tar xOf "$base-sysupgrade.bin" sysupgrade-xiaomi_mi-router-3g/root | head -c 4)" = hsqs
           "$GITHUB_WORKSPACE/openwrt/staging_dir/host/bin/fwtool" -i "$RUNNER_TEMP/meta.json" "$base-sysupgrade.bin"
           grep -F '"xiaomi,mi-router-3g"' "$RUNNER_TEMP/meta.json"
-          for p in kmod-r3g-hnat kmod-mt7603 kmod-mt76x2 wpad-basic-mbedtls ppp-mod-pppoe luci-proto-ppp odhcp6c odhcpd-ipv6only luci-proto-ipv6 iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq luci-base luci-mod-system luci-i18n-base-zh-cn uhttpd rpcd ubi-utils fwtool mtd; do
-            grep -E "^${p}[[:space:]]" "$mf"
+          for p in r3g-accel kmod-r3g-hnat kmod-mt7603 kmod-mt76x2 wpad-basic-mbedtls ppp-mod-pppoe luci-proto-ppp odhcp6c odhcpd-ipv6only luci-proto-ipv6 \
+                   iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq-full luci-base luci-mod-system luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn uhttpd rpcd ubi-utils fwtool mtd \
+                   luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns luci-app-ddns luci-app-upnp luci-app-socat luci-app-watchcat luci-app-wol \
+                   xray-core adguardhome mosdns sing-box hysteria chinadns-ng zerotier xl2tpd wireguard-tools luci-proto-wireguard kmod-wireguard kmod-nft-fullcone kmod-nft-offload \
+                   kmod-usb-net-ipheth kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm usbmuxd libimobiledevice libimobiledevice-utils libusbmuxd libplist; do
+            grep -E "^${p}[[:space:]]" "$mf" || { echo "::error::Missing package: $p"; exit 1; }
           done
-          python3 - "$img" "$base-kernel1.bin" <<'PY'
+          python3 - "$base-kernel1.bin" <<'PY'
           import pathlib, struct, sys, zlib
           for name in sys.argv[1:]:
               data = pathlib.Path(name).read_bytes()
@@ -208,7 +254,7 @@ jobs:
               assert zlib.crc32(data[64:64+size]) == payload
               print(f"{name}: {len(data)} bytes, load {load:#x}, entry {entry:#x}")
           PY
-          cp "$img" "$base"-{kernel1,rootfs0,sysupgrade}.bin "$mf" "$out/"
+          cp "$base"-{kernel1,rootfs0,sysupgrade}.bin "$mf" "$out/"
           cp "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/README.md" "$out/"
           cd "$out"
           if [ "$MHZ" != 880 ]; then
@@ -219,11 +265,11 @@ jobs:
           stat -c '%n %s bytes' *.bin >> "$GITHUB_STEP_SUMMARY"
           cat SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload bench images
+      - name: Upload firmware (no Release)
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-MTK-HNAT-${{ matrix.mhz == 880 && 'BENCH' || format('OC{0}', matrix.mhz) }}-${{ github.run_id }}
-          path: bench/
+          name: R3G-FULL-${{ matrix.mhz }}MHz-${{ github.run_id }}
+          path: firmware/
           if-no-files-found: error
           retention-days: 30
 
