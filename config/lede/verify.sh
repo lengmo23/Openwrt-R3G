@@ -97,6 +97,7 @@ wifi() {
     cmp "$cfg/mtkwifi/99-mtkwifi" "$tree/etc/uci-defaults/99-mtkwifi"
 }
 check 'factory Wi-Fi' wifi
+check '5 GHz crash guard' test -x "$tree/etc/init.d/mtkwifi-guard" -a -L "$tree/etc/rc.d/S19mtkwifi-guard"
 
 firewall() {
     awk '/^[[:space:]]*#/{next}

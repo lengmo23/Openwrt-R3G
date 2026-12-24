@@ -39,5 +39,8 @@ for name, (core, ap) in DRIVERS.items():
     with (src / ap / "Makefile").open("a", newline="") as f:
         # Linux 6.15 ignores EXTRA_CFLAGS.
         # The drivers copy across struct members on purpose, which FORTIFY_SOURCE turns into a panic.
-        f.write("\nccflags-y += $(EXTRA_CFLAGS) -D__NO_FORTIFY -fno-diagnostics-show-caret\n"
+        # They also index past trailing [1] arrays. The kernel's -fstrict-flex-arrays=3 makes that
+        # undefined, so GCC may cut such loops short.
+        f.write("\nccflags-y += $(EXTRA_CFLAGS) -D__NO_FORTIFY -fstrict-flex-arrays=0\n"
+                "ccflags-y += -fno-diagnostics-show-caret\n"
                 f"ccflags-y += -I$(src)/../{core}/compat -include $(src)/../{core}/compat/compat-6.18.h\n")

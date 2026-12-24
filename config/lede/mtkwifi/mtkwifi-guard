@@ -1,0 +1,57 @@
+#!/bin/sh /etc/rc.common
+# On Linux 6.18 the MT7612E vendor driver has been reported to reset the router when rai0 comes
+# up. netifd does that on every boot, so a crash would repeat forever. If the last boot did not
+# survive the first 90 seconds, leave 5 GHz out of LAN and keep the log of the crash.
+START=19
+EXTRA_COMMANDS="retry"
+EXTRA_HELP="	retry	Add 5 GHz to LAN again after a failed start, then reboot"
+
+FLAG=/etc/mtkwifi-5g-starting
+LOG=/etc/mtkwifi-5g-crash.log
+
+set_rai0() {
+	local section
+	for section in $(uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p"); do
+		uci -q del_list "network.$section.ports=rai0"
+		[ "$1" = add ] && uci add_list "network.$section.ports=rai0"
+	done
+	uci commit network
+}
+
+watch_boot() {
+	local i=0
+	while [ $i -lt 45 ]; do
+		sleep 2
+		if dmesg | grep -q '\[#1\]:'; then
+			dmesg > "$LOG"
+			sync
+			reboot -f
+		fi
+		i=$((i + 1))
+	done
+	rm -f "$FLAG"
+	echo 1 > /proc/sys/kernel/panic_on_oops
+}
+
+boot() {
+	uci -q show network | grep -q "'rai0'" || return 0
+	if [ -e "$FLAG" ]; then
+		set_rai0 del
+		rm -f "$FLAG"
+		logger -t mtkwifi "5 GHz is off: the last boot did not finish. See $LOG. Run /etc/init.d/mtkwifi-guard retry"
+		return 0
+	fi
+	touch "$FLAG"
+	sync
+	# The kernel resets one second after an oops, before the log can be saved.
+	echo 0 > /proc/sys/kernel/panic_on_oops
+	watch_boot </dev/null >/dev/null 2>&1 &
+}
+
+start() { :; }
+
+retry() {
+	set_rai0 add
+	rm -f "$FLAG"
+	echo "Reboot to start 5 GHz."
+}
