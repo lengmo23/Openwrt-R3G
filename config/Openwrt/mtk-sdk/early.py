@@ -16,7 +16,7 @@ sdk.mkdir(exist_ok=True)
 files = {ETH+"mtk_ppe.c", ETH+"mtk_ppe.h", ETH+"mtk_eth_soc.c", ETH+"mtk_eth_soc.h",
          "net/netfilter/core.c", "net/netfilter/nf_tables_api.c", ETH+"mtk_ppe_offload.c", "net/Kconfig",
          "include/linux/skbuff.h", "net/core/skbuff.c", "include/linux/netdevice.h",
-         "drivers/net/ppp/ppp_generic.c"}
+         "drivers/net/ppp/ppp_generic.c", "drivers/clk/ralink/clk-mt7621.c"}
 digests = here / "sdk.sha256"
 names = [line.split()[1] for line in digests.read_text().splitlines()]
 
@@ -100,6 +100,7 @@ with TemporaryDirectory() as tmp:
                     apply(root, chunk)
     for patch in sorted(here.glob("999-*.patch")):
         apply(root,patch.read_bytes())
+    apply(root,(here/"cpu-overclock.patch").read_bytes())  # overclocked images only
     # Run the module's own r3g_v1.h against the patched headers and native encoder.
     subprocess.run([sys.executable,str(here/"v1_gen.py"),str(sdk/"hnat.h"),str(root/ETH),tmp],check=True)
     test = root/"v1-test"

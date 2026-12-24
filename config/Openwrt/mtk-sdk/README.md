@@ -449,3 +449,24 @@ returns to software forwarding.
    `revoke-test.sh <IPv6 address>`, and change the delegated prefix.
 11. Unload and reload the module under load. Then 24 h mixed traffic.
    `quarantined` must stay 0. Any "PPE disabled until reboot" is a stop.
+
+## Overclocked images (never run on hardware)
+
+Each run builds three images from one source: stock 880 MHz (`BENCH`) and, as
+separate artifacts with the frequency in every file name, 1000 MHz (`OC1000`) and
+1100 MHz (`OC1100`). Only `cpu-overclock.patch` differs.
+
+- Before any clock is registered, the boot CPU changes the PLL feedback divider
+  43 -> 49 or 54 and waits 100 us. Anything but the stock setup (40 MHz crystal,
+  prediv 1, fbdiv 43) is left alone and logged. Check with
+  `dmesg | grep 'r3g: CPU'`.
+- 1000 MHz is Padavan's K2P template value (0x312) and the value in older R3G
+  patches. 1100 MHz (0x362) has less evidence. Not every chip reaches either.
+- The bus clock is a quarter of the CPU clock, so SPI and GDMA speed up too. The
+  voltage is not raised. Risks: no boot, hangs under load, silent data or flash
+  corruption, more heat. Back up EEPROM and flash first.
+- Going back: the bootloader is not changed and sets the PLL itself. Cut the power,
+  enter Breed and flash the stock kernel1 and rootfs0. If the system is stable,
+  sysupgrade to the stock image without keeping settings also works.
+- Test HNAT on the stock image first. Then start at 1000 MHz and run an hour of
+  traffic and CPU load before trusting it.

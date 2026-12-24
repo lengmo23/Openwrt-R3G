@@ -1,0 +1,63 @@
+clk: ralink: mt7621: raise the R3G CPU clock
+
+Only for the separate overclocked bench images. The workflow sets the frequency.
+Setting fbdiv in place follows Padavan (CONFIG_MT7621_OC); 0x312 is 1000 MHz.
+
+--- a/drivers/clk/ralink/clk-mt7621.c
++++ b/drivers/clk/ralink/clk-mt7621.c
+@@ -13,6 +13,8 @@
+ #include <linux/regmap.h>
+ #include <linux/reset-controller.h>
+ #include <linux/slab.h>
++#include <linux/stringify.h>
++#include <asm/mipsregs.h>
+ #include <dt-bindings/clock/mt7621-clk.h>
+ #include <dt-bindings/reset/mt7621-reset.h>
+ 
+@@ -348,6 +350,38 @@
+ 	return ret;
+ }
+ 
++#define R3G_CPU_MHZ	1000
++
++/*
++ * Runs once on the boot CPU, before any clock is registered or timer started.
++ * Only the exact stock setup is changed: 40 MHz crystal, CPU on its PLL,
++ * prediv 1 (divide by 2), fbdiv 43, which is 880 MHz.
++ */
++static void __init r3g_cpu_overclock(struct mt7621_clk_priv *priv)
++{
++	u32 cfg, sel, pll, start;
++
++	regmap_read(priv->sysc, SYSC_REG_SYSTEM_CONFIG0, &cfg);
++	regmap_read(priv->sysc, SYSC_REG_CLKCFG0, &sel);
++	regmap_read(priv->memc, MEMC_REG_CPU_PLL, &pll);
++	cfg = FIELD_GET(XTAL_MODE_SEL_MASK, cfg);
++	if (cfg < 3 || cfg > 5 || FIELD_GET(CPU_CLK_SEL_MASK, sel) != 1 ||
++	    FIELD_GET(CPU_PLL_PREDIV_MASK, pll) != 1 ||
++	    FIELD_GET(CPU_PLL_FBDIV_MASK, pll) != 43) {
++		pr_warn("r3g: CPU PLL %08x is not stock, left alone\n", pll);
++		return;
++	}
++
++	pll &= ~CPU_PLL_FBDIV_MASK;
++	pll |= FIELD_PREP(CPU_PLL_FBDIV_MASK, R3G_CPU_MHZ / 20 - 1);
++	regmap_write(priv->memc, MEMC_REG_CPU_PLL, pll);
++	/* udelay() is not calibrated yet. CP0 counts at half the CPU clock. */
++	start = read_c0_count();
++	while (read_c0_count() - start < 100 * R3G_CPU_MHZ / 2)
++		;
++	pr_info("r3g: CPU overclocked to " __stringify(R3G_CPU_MHZ) " MHz\n");
++}
++
+ static void __init mt7621_clk_init(struct device_node *node)
+ {
+ 	struct mt7621_clk_priv *priv;
+@@ -369,6 +403,7 @@
+ 		pr_err("Could not get memc syscon regmap\n");
+ 		goto free_clk_priv;
+ 	}
++	r3g_cpu_overclock(priv);
+ 
+ 	count = ARRAY_SIZE(mt7621_clks_base) +
+ 		ARRAY_SIZE(mt7621_fixed_clks) + ARRAY_SIZE(mt7621_gates);

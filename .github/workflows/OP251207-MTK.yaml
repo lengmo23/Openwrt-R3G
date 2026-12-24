@@ -20,8 +20,16 @@ env:
 
 jobs:
   build:
+    name: R3G ${{ matrix.mhz }} MHz
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    # 880 is stock. The others change nothing but the CPU clock.
+    strategy:
+      fail-fast: false
+      matrix:
+        mhz: [880, 1000, 1100]
+    env:
+      MHZ: ${{ matrix.mhz }}
     defaults:
       run:
         shell: bash
@@ -96,6 +104,11 @@ jobs:
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzz-r3g-owner.patch" target/linux/ramips/patches-6.12/
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzzz-r3g-wifi.patch" target/linux/ramips/patches-6.12/
           install -m644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/999-zzzzzz-r3g-ppp.patch" target/linux/ramips/patches-6.12/
+          if [ "$MHZ" != 880 ]; then
+            oc=target/linux/ramips/patches-6.12/999-zzzzzzz-r3g-overclock.patch
+            sed "s/^+#define R3G_CPU_MHZ\t1000$/+#define R3G_CPU_MHZ\t$MHZ/" "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/cpu-overclock.patch" > "$oc"
+            grep -Fx "+#define R3G_CPU_MHZ"$'\t'"$MHZ" "$oc"
+          fi
           patch --batch --forward --fuzz=0 -p1 < "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/dts-owner.patch"
           install -Dm644 "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/r3g_audit.h" target/linux/ramips/files/drivers/net/ethernet/mediatek/r3g_audit.h
           for goal in tools/install toolchain/install target/linux/compile; do
@@ -159,6 +172,11 @@ jobs:
                END{exit !safe}' "$tree/etc/config/firewall"
           dtb=(build_dir/target-mipsel_*/linux-ramips_mt7621/image-mt7621_xiaomi_mi-router-3g.dtb)
           test "$(fdtget "${dtb[0]}" /hnat@1e100000 compatible)" = mediatek,mtk-hnat_v1
+          # The clock change must be in the overclocked kernels and only there.
+          vmlinux=(build_dir/target-mipsel_*/linux-ramips_mt7621/linux-6.12.*/vmlinux)
+          test -s "${vmlinux[0]}"
+          clock=$(grep -aoE 'r3g: CPU overclocked to [0-9]+ MHz' "${vmlinux[0]}" || true)
+          if [ "$MHZ" = 880 ]; then test -z "$clock"; else test "$clock" = "r3g: CPU overclocked to $MHZ MHz"; fi
           out="$GITHUB_WORKSPACE/bench"
           mkdir "$out"
           cp .config "$out/resolved.config"
@@ -193,6 +211,9 @@ jobs:
           cp "$img" "$base"-{kernel1,rootfs0,sysupgrade}.bin "$mf" "$out/"
           cp "$GITHUB_WORKSPACE/config/Openwrt/mtk-sdk/README.md" "$out/"
           cd "$out"
+          if [ "$MHZ" != 880 ]; then
+            for f in *.bin *.manifest; do mv "$f" "cpu${MHZ}mhz-$f"; done
+          fi
           sha256sum *.bin *.manifest resolved.config > SHA256SUMS
           sha256sum -c SHA256SUMS
           stat -c '%n %s bytes' *.bin >> "$GITHUB_STEP_SUMMARY"
@@ -201,7 +222,7 @@ jobs:
       - name: Upload bench images
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-MTK-HNAT-BENCH-${{ github.run_id }}
+          name: R3G-MTK-HNAT-${{ matrix.mhz == 880 && 'BENCH' || format('OC{0}', matrix.mhz) }}-${{ github.run_id }}
           path: bench/
           if-no-files-found: error
           retention-days: 30
@@ -210,7 +231,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-MTK-kbuild-${{ github.run_id }}-${{ github.run_attempt }}
+          name: R3G-MTK-kbuild-${{ matrix.mhz }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: build-logs/
           retention-days: 30
           if-no-files-found: warn
