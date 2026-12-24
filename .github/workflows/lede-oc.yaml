@@ -16,6 +16,7 @@ env:
   LEDE_REF: c6e446b1748d505114cf51b7d734ffcb81a0bc18
   USB_REF: 68f46d5b72031fee03fb43cce1ec09899c4e7dc2
   EXTRA_REF: 2d75cb64aafb9ccd9ceba424d9aea3021255af83
+  ARGON_REF: ffddd4c3c27c55031881c7e7906f649206c4ee04 # v3.2.3
   TZ: Asia/Shanghai
 
 jobs:
@@ -66,6 +67,7 @@ jobs:
           fetch /workdir/openwrt coolsnowwolf/lede "$LEDE_REF"
           fetch /workdir/usb openwrt/packages "$USB_REF"
           fetch /workdir/extra kenzok8/small-package "$EXTRA_REF"
+          fetch /workdir/argon jerrykuku/luci-theme-argon "$ARGON_REF"
           ln -s /workdir/openwrt openwrt
           cp config/lede/feeds.conf openwrt/
           cd openwrt
@@ -80,7 +82,10 @@ jobs:
             rm -rf "feeds/packages/$pkg"
             cp -a "/workdir/usb/$pkg" "feeds/packages/$pkg"
           done
-          ./scripts/feeds update -i packages
+          # Argon 3 includes its settings page, the old plugin owns the same files.
+          rm -rf feeds/luci/themes/luci-theme-argon feeds/luci/applications/luci-app-argon-config /workdir/argon/.git
+          cp -a /workdir/argon feeds/luci/themes/luci-theme-argon
+          ./scripts/feeds update -i packages luci
           ./scripts/feeds install -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/install.log"
 
       - name: Inject initial credential

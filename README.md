@@ -18,6 +18,8 @@ CI 检查 defconfig、缺失依赖和 TLS 冲突，再下载源码、准备内�
 
 HNAT 固定开启，防火墙页面的“路由/NAT 卸载”只读显示 MediaTek HNAT，不写入配置。上游页面的 MediaTek HNAT 选项写入 flow_offloading=3，而 firewall4 只接受 0 和 1，会导致规则全部不加载。99-r3g-hnat 在刷机后首次启动时将该值归零。
 
+Argon 主题固定为 3.2.3，替换 LEDE feed 中 2025-07 的 2.4.3，后者与现行 LuCI 版面不匹配。新版自带设置页，因此移除 luci-app-argon-config。全新安装默认使用 Argon，保留配置升级时沿用原来的主题。
+
 保留上游 30-mt7621-hnat.conf 的 tcp_be_liberal=1。2026-12-24 在 R3G 上实测，设为 0 时 HNAT 连接的后续报文被判为 INVALID 并丢弃，网页卡顿，改为 1 后丢弃停止。
 
 厂商以太网驱动未取到 factory 中的 MAC，每次启动随机生成。99-r3g-hnat 从 factory 0xe006 和 0xe000 读取地址，写入 br-lan 和 eth0.2。

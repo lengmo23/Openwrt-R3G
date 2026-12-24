@@ -15,6 +15,8 @@ sed -i '/\/etc\/shadow/d' package/lean/default-settings/files/zzz-default-settin
 cp "$cfg/99-r3g-hnat" "$board/etc/uci-defaults/"
 # mtkhnat is always on. Show that instead of a choice, its MediaTek HNAT entry stops firewall4.
 patch -d feeds/luci -p1 --fuzz=0 < "$cfg/luci-hnat.patch"
+# Every theme claims the default on first boot and Design runs last. Leave it to Argon.
+sed -i '/set luci.main.mediaurlbase=/d' feeds/luci/themes/luci-theme-design/root/etc/uci-defaults/30_luci-theme-design
 # Keep subsequent patch context aligned with the initial firewall4 patch.
 sed -Ei 's/(option[[:space:]]+(fullcone|flow_offloading|flow_offloading_hw)[[:space:]]+)1$/\10/' package/network/config/firewall4/patches/*.patch
 cp "$cfg/r3g.config" .config
