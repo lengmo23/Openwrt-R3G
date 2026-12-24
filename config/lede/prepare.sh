@@ -11,7 +11,14 @@ grep -F '6t@eth0' "$board/etc/board.d/02_network"
 grep -F 'mtketh-' target/linux/ramips/dts/mt7621_xiaomi_mi-router-3g.dts
 sed -i 's/192\.168\.1\.1"/192.168.5.1"/' package/base-files/files/bin/config_generate
 sed -i '/\/etc\/shadow/d' package/lean/default-settings/files/zzz-default-settings
-sed -i 's/tcp_be_liberal=1/tcp_be_liberal=0/' "$board/etc/sysctl.d/30-mt7621-hnat.conf"
+cp "$cfg/99-r3g-hnat" "$board/etc/uci-defaults/"
+# HNAT loops vendor Wi-Fi uplink through the PPE by way of eth0. With swconfig those packets never
+# come back. Name no such port, so that the CPU forwards the uplink. Downlink still binds.
+sed -i '/^&hnat {$/a\	mtketh-ppd = "none";' target/linux/ramips/dts/mt7621_xiaomi_mi-router-3g.dts
+# mtkhnat is always on. Show that instead of a choice, its MediaTek HNAT entry stops firewall4.
+patch -d feeds/luci -p1 --fuzz=0 < "$cfg/luci-hnat.patch"
+# Every theme claims the default on first boot and Design runs last. Leave it to Argon.
+sed -i '/set luci.main.mediaurlbase=/d' feeds/luci/themes/luci-theme-design/root/etc/uci-defaults/30_luci-theme-design
 # Keep subsequent patch context aligned with the initial firewall4 patch.
 sed -Ei 's/(option[[:space:]]+(fullcone|flow_offloading|flow_offloading_hw)[[:space:]]+)1$/\10/' package/network/config/firewall4/patches/*.patch
 # Vendor Wi-Fi: port both drivers to 6.18 and drop the device's default mt76 packages.

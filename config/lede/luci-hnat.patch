@@ -1,0 +1,27 @@
+--- a/applications/luci-app-firewall/htdocs/luci-static/resources/view/firewall/zones.js
++++ b/applications/luci-app-firewall/htdocs/luci-static/resources/view/firewall/zones.js
+@@ -135,7 +135,23 @@
+ 		/* Netfilter flow offload support */
+ 
+ 		const hasMediatekHNAT = fw4 && runtimeStatus?.hnat_available === true;
+-		if (L.hasSystemFeature('offloading') || hasMediatekHNAT || hasQualcommECM) {
++		if (hasMediatekHNAT) {
++			/* mtkhnat always forwards here. Shown only, never written to the configuration. */
++			s = m.section(form.TypedSection, 'defaults', _('Routing/NAT Offloading'),
++				_('Not fully compatible with QoS/SQM.'));
++
++			s.anonymous = true;
++			s.addremove = false;
++
++			o = s.option(form.ListValue, '_hnat', _('Flow offloading type'),
++				_('Hardware NAT offloading using the MediaTek vendor driver.'));
++			o.value('hnat', _('MediaTek HNAT'));
++			o.readonly = true;
++			o.load = function() { return 'hnat' };
++			o.write = function() {};
++			o.remove = function() {};
++		}
++		else if (L.hasSystemFeature('offloading') || hasQualcommECM) {
+ 			s = m.section(form.TypedSection, 'defaults', _('Routing/NAT Offloading'),
+ 				_('Not fully compatible with QoS/SQM.'));
+ 

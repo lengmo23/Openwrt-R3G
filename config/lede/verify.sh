@@ -76,7 +76,12 @@ keeps_credential() {
 }
 check 'first boot keeps the credential' keeps_credential
 check 'LAN 192.168.5.1' grep -qF '192.168.5.1' "$tree/bin/config_generate"
-check 'strict TCP window' grep -q 'tcp_be_liberal=0' "$tree/etc/sysctl.d/30-mt7621-hnat.conf"
+# Conntrack misses what the PPE forwards. A strict window check then drops live connections.
+check 'TCP window check fits HNAT' grep -qx 'net.netfilter.nf_conntrack_tcp_be_liberal=1' "$tree/etc/sysctl.d/30-mt7621-hnat.conf"
+check 'HNAT and MAC defaults' cmp "$cfg/99-r3g-hnat" "$tree/etc/uci-defaults/99-r3g-hnat"
+check 'Argon 3.2.3' grep -q '^luci-theme-argon - 3\.2\.3-' "$manifest"
+check 'Argon is the default theme' test "$(grep -rl 'set luci.main.mediaurlbase=' "$tree/etc/uci-defaults")" = "$tree/etc/uci-defaults/30_luci-theme-argon"
+check 'fixed HNAT entry' grep -qF "'_hnat'" "$tree/www/luci-static/resources/view/firewall/zones.js"
 swconfig_ports() {
     (set +u
      . "$tree/lib/ramips-switch.sh"
@@ -117,6 +122,7 @@ check 'DTB kernel partition' test "$(fdtget -t x "$dtb" $nand/partition@600000 r
 check 'DTB ubi partition' test "$(fdtget -t x "$dtb" $nand/partition@a00000 reg)" = 'a00000 7580000'
 check 'DTB HNAT LAN' test "$(fdtget "$dtb" /hnat@1e100000 mtketh-lan)" = eth0.1
 check 'DTB HNAT WAN' test "$(fdtget "$dtb" /hnat@1e100000 mtketh-wan)" = eth0.2
+check 'Wi-Fi uplink stays off the PPE' test "$(fdtget "$dtb" /hnat@1e100000 mtketh-ppd)" = none
 
 check 'NAND images' python3 "$cfg/images.py" $bin
 
