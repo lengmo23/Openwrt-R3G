@@ -20,7 +20,8 @@ comm -23 <(grep '=y$' "$cfg/rescue.config" | sort) <(sort .config) | tee "$logs/
 sed -n 's/^# \(CONFIG_[^ ]*\) is not set$/\1=y/p' "$cfg/rescue.config" | sort |
     comm -12 - <(sort .config) | tee -a "$logs/unresolved.txt"
 test ! -s "$logs/unresolved.txt"
-if grep -E '^CONFIG_PACKAGE_(kmod-(cfg80211|mac80211|mt76.*|usb.*)|wpad.*|hostapd.*|luci-app-.*)=y' .config | grep -v 'luci-app-oui='; then
+# Submenu options of unselected apps (_INCLUDE_) are not packages.
+if grep -E '^CONFIG_PACKAGE_(kmod-(cfg80211|mac80211|mt76.*|usb.*)|wpad.*|hostapd.*|luci-app-.*)=y' .config | grep -vE 'luci-app-oui=|_INCLUDE_'; then
     echo '::error::Unwanted packages in the rescue image'
     exit 1
 fi
