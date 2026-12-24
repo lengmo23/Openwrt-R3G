@@ -1,15 +1,15 @@
-name: LEDE MT7621 R3G
+name: LEDE MT7621 R3G CPU overclock
 
 on:
   workflow_dispatch:
   push:
-    branches: [experimental/lede-mt7621]
+    branches: [experimental/lede-mt7621-oc]
 
 permissions:
   contents: read
 
 concurrency:
-  group: lede-mt7621-${{ github.ref }}
+  group: lede-oc-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -22,6 +22,12 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        mhz: [1000, 1100]
+    env:
+      CPU_MHZ: ${{ matrix.mhz }}
     defaults:
       run:
         shell: bash
@@ -147,7 +153,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-LEDE-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: R3G-LEDE-oc${{ matrix.mhz }}-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: build-logs/
           retention-days: 30
           if-no-files-found: warn
@@ -156,7 +162,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-LEDE-test-${{ github.run_id }}
+          name: R3G-LEDE-oc${{ matrix.mhz }}-test-${{ github.run_id }}
           path: firmware/
           if-no-files-found: error
           retention-days: 14

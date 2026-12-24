@@ -20,6 +20,7 @@ cp "$kdir"/linux-6.18*/.config "$logs/kernel-final.config"
 cp "$manifest" "$logs/"
 find "$tree" -printf '%m %s %P %l\n' | sort -k3 > "$logs/rootfs.list"
 
+check "overclock to $CPU_MHZ MHz" grep -aq "CPU overclocked from 880 to $CPU_MHZ MHz" "$kdir"/linux-6.18*/vmlinux
 check 'kernel config' python3 "$cfg/kconfig.py" "$logs/kernel.config" "$logs/kernel-final.config"
 
 module() {
@@ -112,6 +113,8 @@ mkdir "$out"
 cp $bin/*xiaomi_mi-router-3g-squashfs-*.bin "$manifest" "$out/"
 cp "$logs"/{kernel-final.config,resolved.config} "$out/"
 cd "$out"
+# The file name has to tell these images apart from the stock 880 MHz build.
+for f in *; do mv "$f" "cpu${CPU_MHZ}MHz-$f"; done
 sha256sum -- * > SHA256SUMS
 sha256sum -c SHA256SUMS
 {
