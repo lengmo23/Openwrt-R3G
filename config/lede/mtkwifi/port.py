@@ -33,6 +33,9 @@ for name, (core, ap) in DRIVERS.items():
          (r"NdisMoveMemory\(net_dev->dev_addr, pMacAddr, 6\);", "dev_addr_set(net_dev, pMacAddr);", 1),
          (r"NdisMoveMemory\(pNetDev->dev_addr, &pDevOpHook->devAddr\[0\],\s*MAC_ADDR_LEN\);",
           "dev_addr_set(pNetDev, &pDevOpHook->devAddr[0]);", 1))
+    edit(src / core / "ap/ap.c",
+         (r"NdisMoveMemory\(RTMP_OS_NETDEV_GET_PHYADDR\(wdev->if_dev\),\s*wdev->if_addr, MAC_ADDR_LEN\);",
+          "dev_addr_set(wdev->if_dev, wdev->if_addr);", 1))
     with (src / ap / "Makefile").open("a", newline="") as f:
         # Linux 6.15 ignores EXTRA_CFLAGS.
         # The drivers copy across struct members on purpose, which FORTIFY_SOURCE turns into a panic.
