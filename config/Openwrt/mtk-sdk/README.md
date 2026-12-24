@@ -316,7 +316,8 @@ on an R3G, one of which sat in the second way.
 Later frames of that flow leave the stack in prerouting. They go to eth0 with
 VLAN tag 0x1008, and `mtk_tx_set_dma_desc_v1()` sends frames with that tag to PSE
 port 4 (PPE), as the MT7621 vendor driver does. Until the PPE stamped a hit it
-gets copies only, at most ten a second, and the originals stay in software. Four
+gets copies only, at most ten a second, and the originals stay in software.
+Fraglist GSO packets cannot be copied and are neither probed nor counted. Four
 flows without any hit clear `wifi_up`. TCP segments and ACKs seen before always
 take the software path, so frames lost behind the PPE slow a connection down but
 do not stall it. UDP has no such check.
@@ -326,8 +327,9 @@ feeding the flow. If a frame still in the ring refreshes the entry, wired input
 stays off (`hold` 8) and the entry is erased again 20 ms later.
 
 Unproven assumptions: PSE port 4 accepts QDMA frames with this tag, a bound entry
-removes the tag, and checksum offload and TSO work through the PPE. Switch:
-`echo 0 > /sys/module/mtkhnat/parameters/wifi_up`.
+removes the tag, and checksum offload and TSO work through the PPE. Off by
+default: on hardware it did not speed up downloads. Switch:
+`echo 1 > /sys/module/mtkhnat/parameters/wifi_up`.
 
 ### PPPoE on wan (not run on hardware yet)
 

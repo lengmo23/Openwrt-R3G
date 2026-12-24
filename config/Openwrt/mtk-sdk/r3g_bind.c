@@ -60,7 +60,7 @@ extern bool (__rcu *r3g_bound_rx)(struct sk_buff *skb, const struct mtk_rx_dma_v
 static bool wifi = true;
 module_param(wifi, bool, 0600);
 MODULE_PARM_DESC(wifi, "Translate WAN to Wi-Fi flows in the PPE");
-static bool wifi_up = true;
+static bool wifi_up;
 module_param(wifi_up, bool, 0600);
 MODULE_PARM_DESC(wifi_up, "Also translate their Wi-Fi to WAN direction");
 
@@ -826,6 +826,11 @@ static unsigned int r3g_prerouting(void *priv, struct sk_buff *skb,
 			r3g_to_ppe(skb, b, mac);
 			return NF_STOLEN;
 		}
+		/* skb_copy() refuses fraglist GSO. Wait for a plain packet, which
+		 * must not count as a miss.
+		 */
+		if (skb_shinfo(skb)->gso_type & SKB_GSO_FRAGLIST)
+			return NF_ACCEPT;
 		if (time_after(jiffies, READ_ONCE(b->probed) + HZ / 10)) {
 			WRITE_ONCE(b->probed, jiffies);
 			WRITE_ONCE(b->probes, b->probes + 1);
