@@ -1,4 +1,4 @@
-swconfig kmod-mt753x-switch kmod-mediatek-hnat kmod-mt7603 kmod-mt76x2
+swconfig kmod-mt753x-switch kmod-mediatek-hnat kmod-mt7603e kmod-mt76x2e mt_wifi luci-app-mtwifi
 firewall4 kmod-nft-fullcone luci luci-app-firewall luci-ssl-openssl
 iptables-nft ip6tables-nft kmod-nft-compat luci-app-socat socat trojan-plus
 luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns

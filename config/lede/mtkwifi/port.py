@@ -25,7 +25,16 @@ def edit(path, *rules):
 for name, (core, ap) in DRIVERS.items():
     src = root / name / "src"
     shutil.copytree(here / "compat", src / core / "compat", dirs_exist_ok=True)
+    # set_fs() is gone. Its callers are already compiled out, only the declarations remain.
+    edit(src / core / "include/os/rt_linux.h", (r"^\s*mm_segment_t\s+fs;\n", "", 1))
+    # dev_addr is read-only since 5.17 and has to go through dev_addr_set().
+    edit(src / core / "os/linux/rt_linux.c",
+         (r"^\s*mm_segment_t\s+orig_fs;\n", "", 3),
+         (r"NdisMoveMemory\(net_dev->dev_addr, pMacAddr, 6\);", "dev_addr_set(net_dev, pMacAddr);", 1),
+         (r"NdisMoveMemory\(pNetDev->dev_addr, &pDevOpHook->devAddr\[0\],\s*MAC_ADDR_LEN\);",
+          "dev_addr_set(pNetDev, &pDevOpHook->devAddr[0]);", 1))
     with (src / ap / "Makefile").open("a", newline="") as f:
         # Linux 6.15 ignores EXTRA_CFLAGS.
-        f.write("\nccflags-y += $(EXTRA_CFLAGS) -fno-diagnostics-show-caret\n"
+        # The drivers copy across struct members on purpose, which FORTIFY_SOURCE turns into a panic.
+        f.write("\nccflags-y += $(EXTRA_CFLAGS) -D__NO_FORTIFY -fno-diagnostics-show-caret\n"
                 f"ccflags-y += -I$(src)/../{core}/compat -include $(src)/../{core}/compat/compat-6.18.h\n")

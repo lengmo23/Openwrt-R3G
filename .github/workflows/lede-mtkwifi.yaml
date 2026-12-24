@@ -54,7 +54,8 @@ jobs:
 
       # Kernel tree for this quick check only. The firmware job always builds from scratch.
       - name: Reuse the prepared check kernel
-        uses: actions/cache@v4
+        id: kernel
+        uses: actions/cache/restore@v4
         with:
           path: /workdir/check/linux
           key: lede-check-kernel-${{ env.LEDE_REF }}-1
@@ -63,6 +64,13 @@ jobs:
         run: |
           mkdir -p /workdir/check
           bash config/lede/mtkwifi/driver.sh /workdir/openwrt /workdir/check
+
+      - name: Save the check kernel
+        if: always() && steps.kernel.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /workdir/check/linux
+          key: lede-check-kernel-${{ env.LEDE_REF }}-1
 
       - name: Export kernel headers
         if: always()
@@ -216,11 +224,11 @@ jobs:
           retention-days: 30
           if-no-files-found: warn
 
-      - name: Upload R3G test firmware (no Release)
+      - name: Upload encrypted R3G test firmware (no Release)
         if: success()
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-LEDE-test-${{ github.run_id }}
-          path: firmware/
+          name: R3G-LEDE-mtkwifi-encrypted-${{ github.run_id }}
+          path: encrypted/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 3

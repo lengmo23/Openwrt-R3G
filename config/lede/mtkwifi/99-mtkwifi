@@ -1,0 +1,9 @@
+# Bridge the vendor AP interfaces (ra0: 2.4 GHz, rai0: 5 GHz) into LAN. netifd brings them up.
+for section in $(uci -q show network | sed -n "s/^network\.\(@device\[[0-9]*\]\)\.name='br-lan'$/\1/p"); do
+	for ifname in ra0 rai0; do
+		uci -q del_list "network.$section.ports=$ifname"
+		uci add_list "network.$section.ports=$ifname"
+	done
+done
+uci commit network
+exit 0

@@ -25,16 +25,28 @@ check 'kernel config' python3 "$cfg/kconfig.py" "$logs/kernel.config" "$logs/ker
 module() {
     test -s "$(echo "$tree"/lib/modules/6.18.*/"$1.ko")" && grep -rqx "$1" "$tree/etc/modules.d"
 }
-for m in mtkhnat mt753x mt7603e mt76x2e nft_fullcone nft_compat wireguard tun \
+for m in mtkhnat mt753x nft_fullcone nft_compat wireguard tun \
          ipheth rndis_host cdc_ether cdc_ncm xhci-mtk-hcd; do
     check "module $m" module "$m"
 done
 
-for f in usr/sbin/{usbmuxd,xtables-nft-multi,trojan-plus,dnsmasq,ubiformat,wpad} \
+for f in usr/sbin/{usbmuxd,xtables-nft-multi,trojan-plus,dnsmasq,ubiformat} \
          usr/bin/{idevicepair,idevice_id,AdGuardHome,mosdns,xray,sing-box,hysteria,wg,zerotier-one} \
          sbin/{swconfig,sysupgrade} etc/init.d/usbmuxd; do
     check "executable $f" test -x "$tree/$f"
 done
+# mt_wifi loads both vendor modules from preinit instead of modules.d. mt76 also names its
+# 2.4 GHz module mt7603e.ko, so look for a string that only the vendor driver has.
+vendor_wifi() {
+    local dir
+    dir=$(echo "$tree"/lib/modules/6.18.*)
+    grep -q 'l1profile\.dat' "$dir/mt7603e.ko" && grep -q 'mt7615\.2\.dat' "$dir/mt76x2_ap.ko" &&
+    grep -q 'modprobe mt7603e' "$tree/lib/preinit/91_load_wifi.sh" &&
+    grep -q 'modprobe mt76x2_ap' "$tree/lib/preinit/91_load_wifi.sh"
+}
+check 'vendor Wi-Fi modules' vendor_wifi
+no_mt76() { ! awk '{print $1}' "$manifest" | grep -E '^kmod-(mt76-|mt76x02|mt76x2$|mt7603$)'; }
+check 'no mt76 packages' no_mt76
 check 'usbmuxd hotplug' test -s "$tree/etc/hotplug.d/usb/40-usbmuxd"
 check 'NAND upgrade' grep -q 'xiaomi,mi-router-3g|' "$tree/lib/upgrade/platform.sh"
 
@@ -74,12 +86,15 @@ swconfig_ports() {
 }
 check 'swconfig ports' swconfig_ports
 
-# Both radios come up as open APs on LAN from the stock generator.
+# Both vendor radios start as open APs. The uci-defaults script adds ra0 and rai0 to br-lan.
 wifi() {
-    local gen="$tree/lib/wifi/mac80211.sh"
-    test ! -e "$tree/etc/config/wireless" &&
-    test "$(grep -c "disabled='0'" "$gen")" = 2 &&
-    grep -q "network='lan'" "$gen" && grep -q 'encryption="none"' "$gen"
+    local d="$tree/etc/wireless" f
+    grep -qx 'INDEX0_profile_path=/etc/wireless/mt7615/mt7615.1.dat' "$d/l1profile.dat" || return 1
+    for f in "$d"/mt7615/mt7615.{1,2}.dat; do
+        grep -qx 'AuthMode=OPEN' "$f" && grep -qx 'EncrypType=NONE' "$f" &&
+        grep -qx 'RadioOn=1' "$f" && grep -qE '^SSID1=.+' "$f" || return 1
+    done
+    cmp "$cfg/mtkwifi/99-mtkwifi" "$tree/etc/uci-defaults/99-mtkwifi"
 }
 check 'factory Wi-Fi' wifi
 
@@ -108,12 +123,16 @@ test "$failed" = 0 || exit 1
 set -e
 # The full initramfs is about 65 MiB. lzma-loader copies itself forward by only 24 MiB
 # and overwrites its own source, so that image cannot boot and is not delivered.
-mkdir "$out"
+mkdir "$out" "$GITHUB_WORKSPACE/encrypted"
 cp $bin/*xiaomi_mi-router-3g-squashfs-*.bin "$manifest" "$out/"
 cp "$logs"/{kernel-final.config,resolved.config} "$out/"
 cd "$out"
 sha256sum -- * > SHA256SUMS
 sha256sum -c SHA256SUMS
+# The vendor driver licence does not allow redistribution and this repository is public.
+# Upload only an archive that the owner's local private key can open.
+tar cf - -- * | openssl cms -encrypt -binary -stream -aes-256-cbc -outform DER \
+    -out "$GITHUB_WORKSPACE/encrypted/firmware.tar.cms" "$cfg/mtkwifi/artifact.crt"
 {
     echo "R3G LEDE $LEDE_REF, commit $GITHUB_SHA, run $GITHUB_RUN_ID"
     echo '```'

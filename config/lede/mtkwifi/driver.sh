@@ -41,6 +41,7 @@ build() {
     echo "== $name:" $opts
     if "${make[@]}" -k M="$pkg/src/$dir" $opts modules > "$logs/$name.log" 2>&1; then
         ls -l "$pkg/src/$dir/$ko"
+        grep -E 'incompatible|discards|int-conversion|makes (integer|pointer)|implicit-function' "$logs/$name.log" | sort -u || true
         modinfo "$pkg/src/$dir/$ko" | grep -E 'vermagic|alias|depends'
     else
         echo "::error::$name failed: $(grep -c ' error: ' "$logs/$name.log") errors"

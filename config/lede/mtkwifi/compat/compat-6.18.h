@@ -36,20 +36,22 @@ static inline void do_gettimeofday(struct timeval *tv)
 #define del_timer(t)		timer_delete(t)
 #define del_timer_sync(t)	timer_delete_sync(t)
 
-/* 5.18: the pci_* DMA wrappers were removed. They allocated with GFP_ATOMIC. */
+/* 5.18: the pci_* DMA wrappers were removed. They allocated with GFP_ATOMIC.
+ * The drivers pass the PCI device as void *. */
+#define _mtk_dma_dev(p)		(&((struct pci_dev *)(p))->dev)
 #define PCI_DMA_BIDIRECTIONAL	DMA_BIDIRECTIONAL
 #define PCI_DMA_TODEVICE	DMA_TO_DEVICE
 #define PCI_DMA_FROMDEVICE	DMA_FROM_DEVICE
 #define pci_alloc_consistent(p, size, handle) \
-	dma_alloc_coherent(&(p)->dev, size, handle, GFP_ATOMIC)
+	dma_alloc_coherent(_mtk_dma_dev(p), size, handle, GFP_ATOMIC)
 #define pci_free_consistent(p, size, va, handle) \
-	dma_free_coherent(&(p)->dev, size, va, handle)
+	dma_free_coherent(_mtk_dma_dev(p), size, va, handle)
 #define pci_map_single(p, va, size, dir) \
-	dma_map_single(&(p)->dev, va, size, (enum dma_data_direction)(dir))
+	dma_map_single(_mtk_dma_dev(p), va, size, (enum dma_data_direction)(dir))
 #define pci_unmap_single(p, handle, size, dir) \
-	dma_unmap_single(&(p)->dev, handle, size, (enum dma_data_direction)(dir))
-#define pci_dma_mapping_error(p, handle)	dma_mapping_error(&(p)->dev, handle)
-#define pci_set_dma_mask(p, mask)		dma_set_mask(&(p)->dev, mask)
-#define pci_set_consistent_dma_mask(p, mask)	dma_set_coherent_mask(&(p)->dev, mask)
+	dma_unmap_single(_mtk_dma_dev(p), handle, size, (enum dma_data_direction)(dir))
+#define pci_dma_mapping_error(p, handle)	dma_mapping_error(_mtk_dma_dev(p), handle)
+#define pci_set_dma_mask(p, mask)		dma_set_mask(_mtk_dma_dev(p), mask)
+#define pci_set_consistent_dma_mask(p, mask)	dma_set_coherent_mask(_mtk_dma_dev(p), mask)
 
 #endif

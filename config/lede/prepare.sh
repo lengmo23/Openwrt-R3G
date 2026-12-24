@@ -14,7 +14,11 @@ sed -i '/\/etc\/shadow/d' package/lean/default-settings/files/zzz-default-settin
 sed -i 's/tcp_be_liberal=1/tcp_be_liberal=0/' "$board/etc/sysctl.d/30-mt7621-hnat.conf"
 # Keep subsequent patch context aligned with the initial firewall4 patch.
 sed -Ei 's/(option[[:space:]]+(fullcone|flow_offloading|flow_offloading_hw)[[:space:]]+)1$/\10/' package/network/config/firewall4/patches/*.patch
-cp "$cfg/r3g.config" .config
+# Vendor Wi-Fi: port both drivers to 6.18 and drop the device's default mt76 packages.
+python3 "$cfg/mtkwifi/port.py" package/lean/mt/drivers
+sed -i '/define Device\/xiaomi_mi-router-3g$/,/^endef/s/kmod-mt7603 kmod-mt76x2 //' target/linux/ramips/image/mt7621.mk
+install -m 644 "$cfg/mtkwifi/99-mtkwifi" package/base-files/files/etc/uci-defaults/99-mtkwifi
+cat "$cfg/r3g.config" "$cfg/mtkwifi/wifi.config" > .config
 make defconfig 2>&1 | tee "$logs/defconfig.log"
 cp .config "$logs/resolved.config"
 comm -23 <(grep '^CONFIG_PACKAGE_.*=y$' "$cfg/r3g.config" | sort) \
