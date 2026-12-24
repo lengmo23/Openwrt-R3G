@@ -3,6 +3,7 @@
 . /usr/share/libubox/jshn.sh
 
 HNAT=/sys/kernel/debug/r3g_hnat/status
+OWNER=/sys/devices/platform/1e100000.ethernet/r3g_ppe
 
 case "$1" in
 	list)
@@ -19,9 +20,23 @@ case "$1" in
 			else
 				json_add_boolean quarantined 1
 			fi
-		elif nft list flowtables inet 2>/dev/null | grep -q 'flowtable ft '; then
-			active=software
+		else
+			case "$(nft list flowtables inet 2>/dev/null)" in
+				*"flags offload"*) active=official ;;
+				*"flowtable ft "*) active=software ;;
+			esac
 		fi
+		case "$(uci -q get r3g_accel.main.mode):$(cat "$OWNER" 2>/dev/null)" in
+			official:native) ;;
+			mtk:native) json_add_boolean reboot 1 ;;
+			official:*)
+				if [ -e /var/run/r3g-accel.failed ]; then
+					json_add_boolean failed 1
+				else
+					json_add_boolean reboot 1
+				fi
+			;;
+		esac
 		json_add_string active "$active"
 		json_add_string tripped "$(uci -q get r3g_accel.main.tripped)"
 		json_dump

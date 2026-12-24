@@ -65,7 +65,7 @@ for hashes in [digests, here/"kernel-inputs.sha256"]:
     subprocess.run(["sha256sum","-c",str(hashes)],cwd=cache,check=True)
 for name in names:
     shutil.copyfile(cache/name, sdk/name)
-for name in ["mt7621-v1.patch","wired-path.patch","v1-drain.patch","v1-guard.patch","v1-takeover.patch"]:
+for name in ["mt7621-v1.patch","wired-path.patch","v1-drain.patch","v1-guard.patch","v1-takeover.patch","v1-claim.patch"]:
     apply(sdk, (here/name).read_bytes())
 for src in sdk.glob("*.[ch]"):
     require(not re.search(r'\b(?:ndo_flow_offload_check|ndo_flow_offload_stats64_add|flow_offload_hw_path|dsa_queue_count)\b',src.read_text()),
@@ -79,6 +79,8 @@ guard = """if (!hnat_priv->eth->r3g_vendor_ppe ||
 before_map, marker, _ = core.partition("hnat_priv->fe_base = devm_ioremap")
 require(marker and " ".join(guard.split()) in " ".join(before_map.split()) and
         "hnat_priv->ppe_num = 1;" in core, "PPE ownership changed")
+require(before_map.index("!hnat_priv->eth->r3g_vendor_ppe") < before_map.index("R3G_PPE_UNUSED, R3G_PPE_VENDOR"),
+        "the vendor driver must claim the PPE before it maps registers")
 body = core[core.index("int hnat_enable_hook(void)"):core.index("int hnat_warm_init(void)")]
 require("r3g_bind_start()" in body and "hnat_register_nf_hooks" not in core and
         "hnat_init_debugfs" not in core and "hnat_api_init" not in core,
@@ -121,6 +123,11 @@ with TemporaryDirectory() as tmp:
     require(probe.index("if (mtk_vendor_ppe(eth))") < probe.index("soc->offload_version = 0;") <
             probe.index("eth->r3g_vendor_ppe = true;") < probe.index("devm_platform_ioremap_resource("),
             "PPE must be ceded before any register is mapped")
+    give = soc[soc.index("static ssize_t r3g_ppe_store("):soc.index("static DEVICE_ATTR_RW(r3g_ppe);")]
+    steps = ["rtnl_trylock()", "netif_running(", "R3G_PPE_UNUSED, R3G_PPE_NATIVE", "soc->offload_version = 1;",
+             "mtk_ppe_init(", "mtk_eth_offload_init(", "eth->r3g_vendor_ppe = false;"]
+    pos = [give.index(x) for x in steps]
+    require(pos == sorted(pos), "the native driver may take the PPE only while idle and unclaimed")
     rx = soc[soc.index("static int mtk_poll_rx("):]
     require(rx.index("skb_put(skb, pktlen);") < rx.index("rcu_dereference_bh(r3g_bound_rx)") <
             rx.index("eth_type_trans(skb, netdev)"), "translated frames must not reach the stack")

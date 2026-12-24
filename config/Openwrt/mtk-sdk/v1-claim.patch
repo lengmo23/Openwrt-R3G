@@ -1,0 +1,17 @@
+R3G: claim the PPE against the native driver, see 999-zzzzzzz-r3g-native.patch.
+
+--- a/hnat.c
++++ b/hnat.c
+@@ -1869,6 +1869,12 @@
+ 		put_device(&eth_pdev->dev);
+ 		return -EBUSY;
+ 	}
++	/* Against a concurrent r3g_ppe_store(). Kept until reboot. */
++	if (cmpxchg(&hnat_priv->eth->r3g_ppe_user, R3G_PPE_UNUSED, R3G_PPE_VENDOR) ==
++	    R3G_PPE_NATIVE) {
++		put_device(&eth_pdev->dev);
++		return -EBUSY;
++	}
+ 	if (!device_link_add(&pdev->dev, &eth_pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+ 		put_device(&eth_pdev->dev);
+ 		return -ENODEV;

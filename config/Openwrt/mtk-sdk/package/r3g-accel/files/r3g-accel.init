@@ -10,6 +10,9 @@ USE_PROCD=1
 # Exists while a hardware mode has not proven stable. Found at boot, it means
 # that the router went down without a shutdown.
 PENDING=/etc/r3g-accel.pending
+# Reads vendor or native. Accepts native once per boot, with the ports down.
+OWNER=/sys/devices/platform/1e100000.ethernet/r3g_ppe
+FAILED=/var/run/r3g-accel.failed
 MODE=
 
 log() { logger -t r3g-accel "$1"; }
@@ -35,6 +38,18 @@ flow_offloading() {
 	nft list table inet fw4 >/dev/null 2>&1 && fw4 -q reload
 }
 
+take_native() {
+	echo official > "$PENDING"
+	sync
+	# Preinit leaves the conduit up. Netifd opens it again.
+	ip link set eth0 down
+	echo native > "$OWNER"
+	[ "$(cat "$OWNER" 2>/dev/null)" = native ] && return
+	log "the native driver did not get the PPE, using software"
+	touch "$FAILED"
+	settled
+}
+
 boot() {
 	BOOT=1
 	start
@@ -56,14 +71,22 @@ start_service() {
 	config_get_bool wifi main wifi 1
 	config_get_bool wifi_up main wifi_up 0
 	case "$MODE" in
-		standard|software|mtk) ;;
+		standard|software|mtk|official) ;;
 		*) MODE=software ;;
 	esac
-	[ "$MODE" = mtk ] || return 0
+	[ -n "$BOOT" ] && [ "$MODE" = official ] && take_native
+	# The PPE changes hands at boot only. Until then:
+	case "$MODE:$(cat "$OWNER" 2>/dev/null)" in
+		mtk:native|official:vendor|official:) MODE=software ;;
+	esac
+	case "$MODE" in
+		mtk) flow_offloading 0 0; set -- "$wifi" "$wifi_up" ;;
+		official) set -- settle ;;
+		*) return 0 ;;
+	esac
 
-	flow_offloading 0 0
 	procd_open_instance
-	procd_set_param command /usr/libexec/r3g-accel-load "$wifi" "$wifi_up"
+	procd_set_param command /usr/libexec/r3g-accel-load "$@"
 	# Differs every time, so that a reload runs it again.
 	procd_set_param env STAMP="$(cat /proc/uptime)"
 	procd_close_instance
@@ -74,6 +97,7 @@ service_started() {
 	case "$MODE" in
 		standard) unload; flow_offloading 0 0 ;;
 		software) unload; flow_offloading 1 0 ;;
+		official) flow_offloading 1 1 ;;
 	esac
 }
 

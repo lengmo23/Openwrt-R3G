@@ -213,6 +213,7 @@ jobs:
                END{exit !safe}' "$tree/etc/config/firewall"
           dtb=(build_dir/target-mipsel_*/linux-ramips_mt7621/image-mt7621_xiaomi_mi-router-3g.dtb)
           test "$(fdtget "${dtb[0]}" /hnat@1e100000 compatible)" = mediatek,mtk-hnat_v1
+          grep -aq 'PPE taken over by the native driver' build_dir/target-mipsel_*/linux-ramips_mt7621/linux-6.12.*/vmlinux
           # The clock change must be in the overclocked kernels and only there.
           vmlinux=(build_dir/target-mipsel_*/linux-ramips_mt7621/linux-6.12.*/vmlinux)
           test -s "${vmlinux[0]}"

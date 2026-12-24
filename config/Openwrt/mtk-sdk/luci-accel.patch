@@ -11,7 +11,7 @@ fullcone/luci-fullcone.patch.
  'require rpc';
  'require uci';
  'require form';
-@@ -15,13 +17,35 @@
+@@ -15,13 +17,40 @@
  		expect: { result: [] }
  	}),
  
@@ -33,10 +33,15 @@ fullcone/luci-fullcone.patch.
 +		const names = {
 +			standard: _('Standard forwarding'),
 +			software: _('Software acceleration'),
-+			mtk: _('Hardware acceleration (MTK HNAT)')
++			mtk: _('Hardware acceleration (MTK HNAT)'),
++			official: _('Hardware acceleration (OpenWrt official)')
 +		};
 +		const res = [ E('strong', names[st.active] ?? _('unknown')) ];
 +
++		if (st.reboot)
++			res.push(E('br'), _('The selected mode takes effect after a reboot.'));
++		if (st.failed)
++			res.push(E('br'), _('The official driver could not take over the hardware, see the system log.'));
 +		if (st.quarantined)
 +			res.push(E('br'), _('MTK HNAT stopped itself after a hardware error. Reboot to use it again.'));
 +		if (st.tripped)
@@ -48,7 +53,7 @@ fullcone/luci-fullcone.patch.
  	render(data) {
  		if (fwtool.checkLegacySNAT())
  			return fwtool.renderMigration();
-@@ -29,7 +53,7 @@
+@@ -29,7 +58,7 @@
  			return this.renderZones(data);
  	},
  
@@ -57,7 +62,7 @@ fullcone/luci-fullcone.patch.
  		let m, s, o, out;
  		const fw4 = L.hasSystemFeature('firewall4');
  
-@@ -75,32 +99,52 @@
+@@ -75,32 +104,53 @@
  			popt.value('ACCEPT', _('accept'));
  		}
  
@@ -110,7 +115,8 @@ fullcone/luci-fullcone.patch.
 +		o = s.option(form.RichListValue, '_accel_mode', _('Forwarding mode'));
 +		o.value('standard', _('Standard forwarding'), _('No acceleration. For QoS/SQM and troubleshooting.'));
 +		o.value('software', _('Software acceleration'), _('Fast path in the CPU. Default.'));
-+		o.value('mtk', _('Hardware acceleration (MTK HNAT)'), _('Wired traffic is forwarded by the hardware, Wi-Fi downloads are assisted by it.'));
++		o.value('mtk', _('Hardware acceleration (MTK HNAT)'), _('Wired traffic is forwarded by the hardware, Wi-Fi downloads are assisted by it. Needs a reboot when the official driver is active.'));
++		o.value('official', _('Hardware acceleration (OpenWrt official)'), _('Wired traffic only. Takes effect after a reboot.'));
 +		o.optional = false;
 +		o.load = () => uci.get('r3g_accel', 'main', 'mode') ?? 'software';
 +		o.write = (section_id, value) => {
@@ -137,7 +143,7 @@ fullcone/luci-fullcone.patch.
  		s = m.section(form.GridSection, 'zone', _('Zones'));
 --- a/applications/luci-app-firewall/po/zh_Hans/firewall.po
 +++ b/applications/luci-app-firewall/po/zh_Hans/firewall.po
-@@ -1550,3 +1550,48 @@
+@@ -1550,3 +1550,60 @@
  #: applications/luci-app-firewall/htdocs/luci-static/resources/tools/firewall.js:338
  msgid "valid firewall mark"
  msgstr "有效的防火墙标记"
@@ -169,8 +175,8 @@ fullcone/luci-fullcone.patch.
 +msgid "Hardware acceleration (MTK HNAT)"
 +msgstr "硬件加速（MTK HNAT）"
 +
-+msgid "Wired traffic is forwarded by the hardware, Wi-Fi downloads are assisted by it."
-+msgstr "有线流量由硬件转发，并加速 Wi-Fi 下行。"
++msgid "Wired traffic is forwarded by the hardware, Wi-Fi downloads are assisted by it. Needs a reboot when the official driver is active."
++msgstr "有线流量由硬件转发，并加速 Wi-Fi 下行。从 OpenWrt 官方驱动换回时需要重启。"
 +
 +msgid "Accelerate Wi-Fi downloads"
 +msgstr "加速 Wi-Fi 下行"
@@ -186,3 +192,15 @@ fullcone/luci-fullcone.patch.
 +
 +msgid "The router restarted unexpectedly while \"%s\" was starting, so it went back to software acceleration. Select the mode again to retry."
 +msgstr "路由器在启用“%s”后异常重启，已自动退回软件加速。如需重试，请重新选择该方式。"
++
++msgid "Hardware acceleration (OpenWrt official)"
++msgstr "硬件加速（OpenWrt 官方）"
++
++msgid "Wired traffic only. Takes effect after a reboot."
++msgstr "仅加速有线流量，重启后生效。"
++
++msgid "The selected mode takes effect after a reboot."
++msgstr "所选方式将在重启后生效。"
++
++msgid "The official driver could not take over the hardware, see the system log."
++msgstr "官方驱动未能接管硬件，请查看系统日志。"

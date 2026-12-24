@@ -1,5 +1,6 @@
 #!/bin/sh
-# Started by /etc/init.d/r3g-accel: r3g-accel-load <wifi> <wifi_up>
+# Started by /etc/init.d/r3g-accel: r3g-accel-load <wifi> <wifi_up>, or with
+# "settle" to only wait until the running mode has proven stable.
 PENDING=/etc/r3g-accel.pending
 MOD=/sys/module/mtkhnat
 
@@ -8,7 +9,7 @@ fail() {
 	exit 1
 }
 
-if [ ! -d "$MOD" ]; then
+if [ "$1" != settle ] && [ ! -d "$MOD" ]; then
 	i=0
 	until [ "$(cat /sys/class/net/eth0/operstate 2>/dev/null)" = up ]; do
 		i=$((i + 1))
@@ -24,8 +25,10 @@ if [ ! -d "$MOD" ]; then
 		fail "mtkhnat did not start"
 	fi
 fi
-echo "$1" > "$MOD/parameters/wifi"
-echo "$2" > "$MOD/parameters/wifi_up"
+if [ "$1" != settle ]; then
+	echo "$1" > "$MOD/parameters/wifi"
+	echo "$2" > "$MOD/parameters/wifi_up"
+fi
 
 [ -e "$PENDING" ] || exit 0
 sleep 300

@@ -487,6 +487,7 @@ selector. `/etc/config/r3g_accel` stores it and `/etc/init.d/r3g-accel` applies 
 | `standard` | plain software path |
 | `software` (default) | nftables flowtable |
 | `mtk` | `mtkhnat`; options `wifi` (on) and `wifi_up` (off) |
+| `official` | the native driver, hardware flowtable; after a reboot, wired only |
 
 - The service owns `flow_offloading` and `flow_offloading_hw` in the firewall
   config. Both are 0 before `mtkhnat` loads, because it skips connections that a
@@ -497,8 +498,15 @@ selector. `/etc/config/r3g_accel` stores it and `/etc/init.d/r3g-accel` applies 
   Cutting the power within those five minutes looks the same. A crash later than
   that is not caught.
 - `ubus call r3g_accel status` reports what forwards packets now.
+- There is one PPE. Each boot starts with it reserved for `mtkhnat`. For `official`,
+  the service closes eth0 before the network starts and writes `native` to
+  `/sys/devices/platform/1e100000.ethernet/r3g_ppe` (`999-zzzzzzz-r3g-native.patch`).
+  The Ethernet driver then sets the PPE up as its probe would have. It refuses
+  while a port is open or after `mtkhnat` was loaded, and `mtkhnat` refuses
+  afterwards. Neither side gives it back before a reboot. If the takeover fails,
+  forwarding stays in software. The bootloader and flash layout are not involved.
 
 On hardware so far (1100 MHz bench image, module loaded by hand): wired download
 about 900 Mbit/s with an idle CPU; 5 GHz download about 390 to 470 Mbit/s with
 less CPU load than without. Not tested: upload, PPPoE, long runs, the service
-above, and HNAT together with Full Cone NAT or the proxies.
+and the native takeover above, and HNAT together with Full Cone NAT or the proxies.

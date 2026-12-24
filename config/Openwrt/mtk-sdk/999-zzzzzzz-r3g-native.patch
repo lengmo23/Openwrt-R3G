@@ -1,0 +1,123 @@
+R3G: let user space give the PPE to this driver before the network starts, once
+per boot and only while mtkhnat never used it.
+
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.c
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.c
+@@ -28,6 +28,8 @@
+ #include <linux/phy/phy.h>
+ #include <linux/jhash.h>
+ #include <linux/bitfield.h>
++#include <linux/rtnetlink.h>
++#include <linux/sched/signal.h>
+ #include <net/dsa.h>
+ #include <net/dst_metadata.h>
+ #include <net/gso.h>
+@@ -5475,7 +5477,7 @@
+ }
+ 
+ /* An enabled vendor HNAT node pointing at this FE takes the PPE away from
+- * the native driver for this boot. There is no runtime handover.
++ * the native driver. r3g_ppe_store() can give it back once per boot.
+  */
+ static bool mtk_vendor_ppe(struct mtk_eth *eth)
+ {
+@@ -5496,6 +5498,55 @@
+ 	return false;
+ }
+ 
++static ssize_t r3g_ppe_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	struct mtk_eth *eth = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%s\n", eth->r3g_vendor_ppe ? "vendor" : "native");
++}
++
++/* Hand the PPE to the native driver before the network starts. The next
++ * mtk_open() starts it and points GMAC1 at it, as after a normal probe.
++ */
++static ssize_t r3g_ppe_store(struct device *dev, struct device_attribute *attr,
++			     const char *buf, size_t len)
++{
++	struct mtk_eth *eth = dev_get_drvdata(dev);
++	struct mtk_soc_data *soc;
++	int i, err = -EBUSY;
++
++	if (!sysfs_streq(buf, "native"))
++		return -EINVAL;
++	if (!rtnl_trylock())
++		return restart_syscall();
++	for (i = 0; i < MTK_MAX_DEVS; i++)
++		if (eth->netdev[i] && netif_running(eth->netdev[i]))
++			goto out;
++	/* The vendor driver claims it in hnat_probe() and never returns it. */
++	if (cmpxchg(&eth->r3g_ppe_user, R3G_PPE_UNUSED, R3G_PPE_NATIVE) != R3G_PPE_UNUSED)
++		goto out;
++
++	soc = (struct mtk_soc_data *)eth->soc;	/* the copy made by mtk_probe() */
++	soc->offload_version = 1;
++	soc->ppe_num = 1;
++	eth->ppe[0] = mtk_ppe_init(eth, eth->base + soc->reg_map->ppe_base, 0);
++	err = eth->ppe[0] ? mtk_eth_offload_init(eth, 0) : -ENOMEM;
++	if (err) {
++		/* Nobody owns the PPE until reboot. */
++		mtk_ppe_deinit(eth);
++		eth->ppe[0] = NULL;
++		soc->offload_version = 0;
++		soc->ppe_num = 0;
++		goto out;
++	}
++	eth->r3g_vendor_ppe = false;
++	dev_info(dev, "PPE taken over by the native driver\n");
++out:
++	rtnl_unlock();
++	return err ? err : len;
++}
++static DEVICE_ATTR_RW(r3g_ppe);
++
+ static int mtk_probe(struct platform_device *pdev)
+ {
+ 	struct resource *res = NULL, *res_sram;
+@@ -5510,7 +5561,7 @@
+ 	eth->soc = of_device_get_match_data(&pdev->dev);
+ 
+ 	eth->dev = &pdev->dev;
+-	/* Decided once, before any PPE register or table exists. */
++	/* Decided before any PPE register or table exists. */
+ 	if (mtk_vendor_ppe(eth)) {
+ 		struct mtk_soc_data *soc;
+ 
+@@ -5800,6 +5851,8 @@
+ 	platform_set_drvdata(pdev, eth);
+ 	schedule_delayed_work(&eth->reset.monitor_work,
+ 			      MTK_DMA_MONITOR_TIMEOUT);
++	if (eth->r3g_vendor_ppe && device_create_file(&pdev->dev, &dev_attr_r3g_ppe))
++		dev_warn(&pdev->dev, "no r3g_ppe attribute, the PPE stays with the vendor driver\n");
+ 
+ 	return 0;
+ 
+@@ -5836,6 +5889,7 @@
+ 	struct mtk_mac *mac;
+ 	int i;
+ 
++	device_remove_file(&pdev->dev, &dev_attr_r3g_ppe);
+ 	/* stop all devices to make sure that dma is properly shut down */
+ 	for (i = 0; i < MTK_MAX_DEVS; i++) {
+ 		if (!eth->netdev[i])
+--- a/drivers/net/ethernet/mediatek/mtk_eth_soc.h
++++ b/drivers/net/ethernet/mediatek/mtk_eth_soc.h
+@@ -394,6 +394,7 @@
+  * comes back untranslated, it belongs to no DSA user port.
+  */
+ #define R3G_PPE_TCI		0x1008
++enum { R3G_PPE_UNUSED, R3G_PPE_VENDOR, R3G_PPE_NATIVE };
+ 
+ /* PDMA descriptor rxd5 */
+ #define MTK_RXD5_FOE_ENTRY	GENMASK(14, 0)
+@@ -1379,6 +1380,7 @@
+ 
+ 	struct mtk_ppe			*ppe[3];
+ 	bool				r3g_vendor_ppe;
++	int				r3g_ppe_user;	/* first one wins until reboot */
+ 	struct rhashtable		flow_table;
+ 
+ 	struct bpf_prog			__rcu *prog;
