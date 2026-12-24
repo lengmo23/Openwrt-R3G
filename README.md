@@ -26,6 +26,8 @@ Argon 主题固定为 3.2.3，替换 LEDE feed 中 2025-07 的 2.4.3，后者与
 
 厂商以太网驱动未取到 factory 中的 MAC，每次启动随机生成。99-r3g-hnat 从 factory 0xe006 和 0xe000 读取地址，写入 br-lan 和 eth0.2。
 
+本分支固件将 CPU 从 880 MHz 超频到 1100 MHz，overclock.patch 与 experimental/lede-mt7621-oc 相同。内核在注册时钟前改写 CPU PLL，仅当引导程序留下标准的 880 MHz 设置时生效，否则保持原频并打印警告。不改引导程序，刷回 880 MHz 固件即恢复。880 MHz 版见提交 7260424。1100 MHz 与厂商 Wi-Fi 的组合未经实机验证，不稳定时先换回 880 MHz 排查。
+
 ## 首次使用
 
 出厂 LAN 192.168.5.1，root 来自 Actions Secret R3G_PASSWORD。沿用 mac80211 的双频 LAN 开放 AP 生成逻辑，仅修改出厂 LAN 回退值，不写入已有无线配置。WAN 输入保持拒绝。仅在隔离环境调试，立即修改 root 密码并为双频设置加密密码。固件含初始密码哈希，谨慎保管。

@@ -10,6 +10,7 @@ test "$ramips_switch_ports" = ' 3:lan 2:lan 1:wan'
 grep -F '6t@eth0' "$board/etc/board.d/02_network"
 grep -F 'mtketh-' target/linux/ramips/dts/mt7621_xiaomi_mi-router-3g.dts
 sed -i 's/192\.168\.1\.1"/192.168.5.1"/' package/base-files/files/bin/config_generate
+sed "s/@MHZ@/$CPU_MHZ/" "$cfg/overclock.patch" > target/linux/ramips/patches-6.18/999-z-mt7621-overclock.patch
 sed -i '/\/etc\/shadow/d' package/lean/default-settings/files/zzz-default-settings
 cp "$cfg/99-r3g-hnat" "$board/etc/uci-defaults/"
 # HNAT loops vendor Wi-Fi uplink through the PPE by way of eth0. With swconfig those packets never

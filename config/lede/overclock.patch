@@ -1,0 +1,55 @@
+Overclock the MT7621 CPU from 880 to @MHZ@ MHz.
+
+prepare.sh fills in the frequency. The register values match those used by Padavan:
+1000 MHz is 0x312 and 1100 MHz is 0x362.
+
+--- a/drivers/clk/ralink/clk-mt7621.c
++++ b/drivers/clk/ralink/clk-mt7621.c
+@@ -348,6 +348,38 @@
+ 	return ret;
+ }
+ 
++/* Bits 10:0 hold FBDIV (10:4) and the low control bits that every known image sets to 2. */
++#define MT7621_OC_MHZ		@MHZ@
++#define MT7621_OC_PLL		((MT7621_OC_MHZ / 20 - 1) << 4 | 0x2)
++
++/*
++ * Raise the CPU PLL before the CPU clock and the timers are registered, so they all see the
++ * new rate. Leave the PLL alone unless the boot loader left the stock 880 MHz setup:
++ * CPU on its PLL, 40 MHz crystal, PREDIV 1, FBDIV 43.
++ */
++static void __init mt7621_cpu_overclock(struct mt7621_clk_priv *priv)
++{
++	u32 clkcfg, syscfg, pll, xtal;
++	int i;
++
++	regmap_read(priv->sysc, SYSC_REG_CLKCFG0, &clkcfg);
++	regmap_read(priv->sysc, SYSC_REG_SYSTEM_CONFIG0, &syscfg);
++	regmap_read(priv->memc, MEMC_REG_CPU_PLL, &pll);
++	xtal = FIELD_GET(XTAL_MODE_SEL_MASK, syscfg);
++
++	if (FIELD_GET(CPU_CLK_SEL_MASK, clkcfg) != 1 || xtal < 3 || xtal > 5 ||
++	    FIELD_GET(CPU_PLL_PREDIV_MASK, pll) != 1 ||
++	    FIELD_GET(CPU_PLL_FBDIV_MASK, pll) != 43) {
++		pr_warn("mt7621: CPU PLL %08x is not the stock 880 MHz setup, not overclocked\n", pll);
++		return;
++	}
++
++	regmap_write(priv->memc, MEMC_REG_CPU_PLL, (pll & ~GENMASK(10, 0)) | MT7621_OC_PLL);
++	for (i = 0; i < 100000; i++)
++		barrier();
++	pr_info("mt7621: CPU overclocked from 880 to " __stringify(MT7621_OC_MHZ) " MHz\n");
++}
++
+ static void __init mt7621_clk_init(struct device_node *node)
+ {
+ 	struct mt7621_clk_priv *priv;
+@@ -370,6 +402,8 @@
+ 		goto free_clk_priv;
+ 	}
+ 
++	mt7621_cpu_overclock(priv);
++
+ 	count = ARRAY_SIZE(mt7621_clks_base) +
+ 		ARRAY_SIZE(mt7621_fixed_clks) + ARRAY_SIZE(mt7621_gates);
+ 	clk_data = kzalloc(struct_size(clk_data, hws, count), GFP_KERNEL);

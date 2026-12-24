@@ -95,6 +95,8 @@ jobs:
     needs: driver
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    env:
+      CPU_MHZ: 1100
     defaults:
       run:
         shell: bash
@@ -224,7 +226,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-LEDE-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          name: R3G-LEDE-mtkwifi-oc1100-logs-${{ github.run_id }}-${{ github.run_attempt }}
           path: build-logs/
           retention-days: 30
           if-no-files-found: warn
@@ -233,7 +235,7 @@ jobs:
         if: success()
         uses: actions/upload-artifact@v6
         with:
-          name: R3G-LEDE-mtkwifi-encrypted-${{ github.run_id }}
+          name: R3G-LEDE-mtkwifi-oc1100-encrypted-${{ github.run_id }}
           path: encrypted/
           if-no-files-found: error
           retention-days: 3
