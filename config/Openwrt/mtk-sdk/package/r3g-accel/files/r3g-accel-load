@@ -1,0 +1,33 @@
+#!/bin/sh
+# Started by /etc/init.d/r3g-accel: r3g-accel-load <wifi> <wifi_up>
+PENDING=/etc/r3g-accel.pending
+MOD=/sys/module/mtkhnat
+
+fail() {
+	logger -t r3g-accel "$1"
+	exit 1
+}
+
+if [ ! -d "$MOD" ]; then
+	i=0
+	until [ "$(cat /sys/class/net/eth0/operstate 2>/dev/null)" = up ]; do
+		i=$((i + 1))
+		[ "$i" -le 120 ] || fail "eth0 is down, mtkhnat not loaded"
+		sleep 1
+	done
+	echo mtk > "$PENDING"
+	sync
+	modprobe mtkhnat
+	if [ ! -e /sys/kernel/debug/r3g_hnat/status ]; then
+		rmmod mtkhnat
+		rm -f "$PENDING"
+		fail "mtkhnat did not start"
+	fi
+fi
+echo "$1" > "$MOD/parameters/wifi"
+echo "$2" > "$MOD/parameters/wifi_up"
+
+[ -e "$PENDING" ] || exit 0
+sleep 300
+rm -f "$PENDING"
+sync

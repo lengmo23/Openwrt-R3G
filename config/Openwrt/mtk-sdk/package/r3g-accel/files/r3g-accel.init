@@ -1,0 +1,84 @@
+#!/bin/sh /etc/rc.common
+# Applies /etc/config/r3g_accel. Owns flow_offloading* in the firewall config:
+# mtkhnat skips connections that a flowtable has taken over.
+
+# Before firewall (19) and network (20).
+START=18
+STOP=89
+USE_PROCD=1
+
+# Exists while a hardware mode has not proven stable. Found at boot, it means
+# that the router went down without a shutdown.
+PENDING=/etc/r3g-accel.pending
+MODE=
+
+log() { logger -t r3g-accel "$1"; }
+
+settled() {
+	[ -e "$PENDING" ] || return 0
+	rm -f "$PENDING"
+	sync
+}
+
+unload() {
+	[ -d /sys/module/mtkhnat ] && ! rmmod mtkhnat && log "mtkhnat did not unload"
+	settled
+}
+
+flow_offloading() {
+	[ "$(uci -q get firewall.@defaults[0].flow_offloading)" = "$1" ] &&
+		[ "$(uci -q get firewall.@defaults[0].flow_offloading_hw)" = "$2" ] && return
+	uci set firewall.@defaults[0].flow_offloading="$1"
+	uci set firewall.@defaults[0].flow_offloading_hw="$2"
+	uci commit firewall
+	# Not at boot, where the firewall starts next.
+	nft list table inet fw4 >/dev/null 2>&1 && fw4 -q reload
+}
+
+boot() {
+	BOOT=1
+	start
+}
+
+start_service() {
+	local wifi wifi_up
+
+	if [ -n "$BOOT" ] && [ -e "$PENDING" ]; then
+		log "unclean restart with $(cat "$PENDING"), back to software"
+		uci set r3g_accel.main.tripped="$(cat "$PENDING")"
+		uci set r3g_accel.main.mode=software
+		uci commit r3g_accel
+		settled
+	fi
+
+	config_load r3g_accel
+	config_get MODE main mode software
+	config_get_bool wifi main wifi 1
+	config_get_bool wifi_up main wifi_up 0
+	case "$MODE" in
+		standard|software|mtk) ;;
+		*) MODE=software ;;
+	esac
+	[ "$MODE" = mtk ] || return 0
+
+	flow_offloading 0 0
+	procd_open_instance
+	procd_set_param command /usr/libexec/r3g-accel-load "$wifi" "$wifi_up"
+	# Differs every time, so that a reload runs it again.
+	procd_set_param env STAMP="$(cat /proc/uptime)"
+	procd_close_instance
+}
+
+# By now procd has stopped a loader that is no longer wanted.
+service_started() {
+	case "$MODE" in
+		standard) unload; flow_offloading 0 0 ;;
+		software) unload; flow_offloading 1 0 ;;
+	esac
+}
+
+service_stopped() { unload; }
+
+shutdown() { settled; }
+
+service_triggers() { procd_add_reload_trigger r3g_accel; }

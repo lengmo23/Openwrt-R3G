@@ -1,0 +1,14 @@
+{
+	"r3g-accel": {
+		"description": "Grant access to forwarding acceleration",
+		"read": {
+			"ubus": {
+				"r3g_accel": [ "status" ]
+			},
+			"uci": [ "r3g_accel" ]
+		},
+		"write": {
+			"uci": [ "r3g_accel" ]
+		}
+	}
+}

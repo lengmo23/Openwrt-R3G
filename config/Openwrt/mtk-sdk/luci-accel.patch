@@ -1,0 +1,188 @@
+R3G: replace the flow offloading selector by one for r3g-accel. Applied after
+fullcone/luci-fullcone.patch.
+
+--- a/applications/luci-app-firewall/htdocs/luci-static/resources/view/firewall/zones.js
++++ b/applications/luci-app-firewall/htdocs/luci-static/resources/view/firewall/zones.js
+@@ -1,5 +1,7 @@
+ 'use strict';
+ 'require view';
++'require dom';
++'require poll';
+ 'require rpc';
+ 'require uci';
+ 'require form';
+@@ -15,13 +17,35 @@
+ 		expect: { result: [] }
+ 	}),
+ 
++	callAccelStatus: rpc.declare({
++		object: 'r3g_accel',
++		method: 'status'
++	}),
++
+ 	load() {
+ 		return Promise.all([
+ 			this.callConntrackHelpers(),
+-			firewall.getDefaults()
++			firewall.getDefaults(),
++			L.resolveDefault(this.callAccelStatus(), {})
+ 		]);
+ 	},
+ 
++	renderAccelStatus(st) {
++		const names = {
++			standard: _('Standard forwarding'),
++			software: _('Software acceleration'),
++			mtk: _('Hardware acceleration (MTK HNAT)')
++		};
++		const res = [ E('strong', names[st.active] ?? _('unknown')) ];
++
++		if (st.quarantined)
++			res.push(E('br'), _('MTK HNAT stopped itself after a hardware error. Reboot to use it again.'));
++		if (st.tripped)
++			res.push(E('br'), _('The router restarted unexpectedly while "%s" was starting, so it went back to software acceleration. Select the mode again to retry.').format(names[st.tripped] ?? st.tripped));
++
++		return res;
++	},
++
+ 	render(data) {
+ 		if (fwtool.checkLegacySNAT())
+ 			return fwtool.renderMigration();
+@@ -29,7 +53,7 @@
+ 			return this.renderZones(data);
+ 	},
+ 
+-	renderZones([ctHelpers, fwDefaults]) {
++	renderZones([ctHelpers, fwDefaults, accelStatus]) {
+ 		let m, s, o, out;
+ 		const fw4 = L.hasSystemFeature('firewall4');
+ 
+@@ -75,32 +99,52 @@
+ 			popt.value('ACCEPT', _('accept'));
+ 		}
+ 
+-		/* Netfilter flow offload support */
++		/* One selector for every forwarding path, applied by r3g-accel. It also
++		 * writes flow_offloading and flow_offloading_hw.
++		 */
++		m.chain('r3g_accel');
++		s = m.section(form.TypedSection, 'defaults', _('Forwarding acceleration'),
++			_('Accelerated connections bypass QoS/SQM. Proxied traffic is always handled by the CPU.'));
+ 
+-		if (L.hasSystemFeature('offloading')) {
+-			s = m.section(form.TypedSection, 'defaults', _('Routing/NAT Offloading'),
+-				_('Not fully compatible with QoS/SQM.'));
+-
+-			s.anonymous = true;
+-			s.addremove = false;
+-
+-			o = s.option(form.RichListValue, "offloading_type", _("Flow offloading type"));
+-			o.value('0', _("None"));
+-			o.value('1', _("Software flow offloading"), _('Software based offloading for routing/NAT.'));
+-			o.value('2', _("Hardware flow offloading"), _('Hardware based offloading for routing with/without NAT.') + ' ' + _(' Requires hardware NAT support.'));
+-			o.optional = false;
+-			o.load = function (section_id) {
+-				const flow_offloading = uci.get('firewall', section_id, 'flow_offloading');
+-				const flow_offloading_hw = uci.get('firewall', section_id, 'flow_offloading_hw');
+-				return (flow_offloading === '1')
+-					? (flow_offloading_hw === '1' ? '2' : '1')
+-					: '0';
+-			};
+-			o.write = function(section_id, value) {
+-				uci.set('firewall', section_id, 'flow_offloading', value === '0' ? null : '1');
+-				uci.set('firewall', section_id, 'flow_offloading_hw', value === '2' ? '1' : null);
+-			};
+-		}
++		s.anonymous = true;
++		s.addremove = false;
++
++		o = s.option(form.DummyValue, '_accel_status', _('Active now'));
++		o.renderWidget = () => {
++			const node = E('output', this.renderAccelStatus(accelStatus));
++
++			poll.add(() => L.resolveDefault(this.callAccelStatus(), {}).then((st) => {
++				dom.content(node, this.renderAccelStatus(st));
++			}));
++
++			return node;
++		};
++
++		o = s.option(form.RichListValue, '_accel_mode', _('Forwarding mode'));
++		o.value('standard', _('Standard forwarding'), _('No acceleration. For QoS/SQM and troubleshooting.'));
++		o.value('software', _('Software acceleration'), _('Fast path in the CPU. Default.'));
++		o.value('mtk', _('Hardware acceleration (MTK HNAT)'), _('Wired traffic is forwarded by the hardware, Wi-Fi downloads are assisted by it.'));
++		o.optional = false;
++		o.load = () => uci.get('r3g_accel', 'main', 'mode') ?? 'software';
++		o.write = (section_id, value) => {
++			uci.set('r3g_accel', 'main', 'mode', value);
++			uci.unset('r3g_accel', 'main', 'tripped');
++		};
++
++		o = s.option(form.Flag, '_accel_wifi', _('Accelerate Wi-Fi downloads'));
++		o.depends('_accel_mode', 'mtk');
++		o.rmempty = false;
++		o.retain = true;
++		o.load = () => uci.get('r3g_accel', 'main', 'wifi') ?? '1';
++		o.write = (section_id, value) => uci.set('r3g_accel', 'main', 'wifi', value);
++
++		o = s.option(form.Flag, '_accel_wifi_up', _('Accelerate Wi-Fi uploads'),
++			_('Experimental. Needs download acceleration.'));
++		o.depends({ '_accel_mode': 'mtk', '_accel_wifi': '1' });
++		o.rmempty = false;
++		o.retain = true;
++		o.load = () => uci.get('r3g_accel', 'main', 'wifi_up') ?? '0';
++		o.write = (section_id, value) => uci.set('r3g_accel', 'main', 'wifi_up', value);
+ 
+ 
+ 		s = m.section(form.GridSection, 'zone', _('Zones'));
+--- a/applications/luci-app-firewall/po/zh_Hans/firewall.po
++++ b/applications/luci-app-firewall/po/zh_Hans/firewall.po
+@@ -1550,3 +1550,48 @@
+ #: applications/luci-app-firewall/htdocs/luci-static/resources/tools/firewall.js:338
+ msgid "valid firewall mark"
+ msgstr "有效的防火墙标记"
++
++msgid "Forwarding acceleration"
++msgstr "转发加速"
++
++msgid "Accelerated connections bypass QoS/SQM. Proxied traffic is always handled by the CPU."
++msgstr "已加速的连接会绕过 QoS/SQM。代理流量始终由 CPU 处理。"
++
++msgid "Active now"
++msgstr "当前生效"
++
++msgid "Forwarding mode"
++msgstr "转发方式"
++
++msgid "Standard forwarding"
++msgstr "标准转发"
++
++msgid "No acceleration. For QoS/SQM and troubleshooting."
++msgstr "不加速，兼容性最好，适合 QoS 限速和排查问题。"
++
++msgid "Software acceleration"
++msgstr "软件加速"
++
++msgid "Fast path in the CPU. Default."
++msgstr "由 CPU 快速转发，适合日常使用（默认）。"
++
++msgid "Hardware acceleration (MTK HNAT)"
++msgstr "硬件加速（MTK HNAT）"
++
++msgid "Wired traffic is forwarded by the hardware, Wi-Fi downloads are assisted by it."
++msgstr "有线流量由硬件转发，并加速 Wi-Fi 下行。"
++
++msgid "Accelerate Wi-Fi downloads"
++msgstr "加速 Wi-Fi 下行"
++
++msgid "Accelerate Wi-Fi uploads"
++msgstr "加速 Wi-Fi 上行"
++
++msgid "Experimental. Needs download acceleration."
++msgstr "实验功能，需要同时开启下行加速。"
++
++msgid "MTK HNAT stopped itself after a hardware error. Reboot to use it again."
++msgstr "MTK HNAT 检测到硬件异常后已自行停用，重启后才能再次使用。"
++
++msgid "The router restarted unexpectedly while \"%s\" was starting, so it went back to software acceleration. Select the mode again to retry."
++msgstr "路由器在启用“%s”后异常重启，已自动退回软件加速。如需重试，请重新选择该方式。"

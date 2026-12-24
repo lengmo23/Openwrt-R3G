@@ -1,0 +1,29 @@
+#!/bin/sh
+# ubus call r3g_accel status: what forwards packets now, not what is configured.
+. /usr/share/libubox/jshn.sh
+
+HNAT=/sys/kernel/debug/r3g_hnat/status
+
+case "$1" in
+	list)
+		echo '{ "status": {} }'
+	;;
+	call)
+		[ "$2" = status ] || exit 1
+		read -r _
+		json_init
+		active=standard
+		if [ -e "$HNAT" ]; then
+			if grep -qx 'quarantined 0' "$HNAT"; then
+				active=mtk
+			else
+				json_add_boolean quarantined 1
+			fi
+		elif nft list flowtables inet 2>/dev/null | grep -q 'flowtable ft '; then
+			active=software
+		fi
+		json_add_string active "$active"
+		json_add_string tripped "$(uci -q get r3g_accel.main.tripped)"
+		json_dump
+	;;
+esac
