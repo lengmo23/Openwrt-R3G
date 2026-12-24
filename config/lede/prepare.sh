@@ -13,10 +13,8 @@ sed -i 's/192\.168\.1\.1"/192.168.5.1"/' package/base-files/files/bin/config_gen
 sed "s/@MHZ@/$CPU_MHZ/" "$cfg/overclock.patch" > target/linux/ramips/patches-6.18/999-z-mt7621-overclock.patch
 sed -i '/\/etc\/shadow/d' package/lean/default-settings/files/zzz-default-settings
 cp "$cfg/99-r3g-hnat" "$board/etc/uci-defaults/"
-# mtkhnat is always on. Drop the offloading menu, its MediaTek HNAT entry stops firewall4.
-zones=feeds/luci/applications/luci-app-firewall/htdocs/luci-static/resources/view/firewall/zones.js
-sed -i "s/if (L.hasSystemFeature('offloading') || hasMediatekHNAT || hasQualcommECM) {/if (!hasMediatekHNAT \&\& (L.hasSystemFeature('offloading') || hasQualcommECM)) {/" "$zones"
-grep -F 'if (!hasMediatekHNAT && (' "$zones"
+# mtkhnat is always on. Show that instead of a choice, its MediaTek HNAT entry stops firewall4.
+patch -d feeds/luci -p1 --fuzz=0 < "$cfg/luci-hnat.patch"
 # Keep subsequent patch context aligned with the initial firewall4 patch.
 sed -Ei 's/(option[[:space:]]+(fullcone|flow_offloading|flow_offloading_hw)[[:space:]]+)1$/\10/' package/network/config/firewall4/patches/*.patch
 cp "$cfg/r3g.config" .config

@@ -68,7 +68,7 @@ check 'LAN 192.168.5.1' grep -qF '192.168.5.1' "$tree/bin/config_generate"
 # Conntrack misses what the PPE forwards. A strict window check then drops live connections.
 check 'TCP window check fits HNAT' grep -qx 'net.netfilter.nf_conntrack_tcp_be_liberal=1' "$tree/etc/sysctl.d/30-mt7621-hnat.conf"
 check 'HNAT and MAC defaults' cmp "$cfg/99-r3g-hnat" "$tree/etc/uci-defaults/99-r3g-hnat"
-check 'no offloading menu' grep -qE '!hasMediatekHNAT ?&& ?\(' "$tree/www/luci-static/resources/view/firewall/zones.js"
+check 'fixed HNAT entry' grep -qF "'_hnat'" "$tree/www/luci-static/resources/view/firewall/zones.js"
 swconfig_ports() {
     (set +u
      . "$tree/lib/ramips-switch.sh"
