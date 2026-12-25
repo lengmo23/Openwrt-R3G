@@ -8,3 +8,4 @@
 - 保留全新安装的 LAN 默认 192.168.5.1/24 和上海时区、简体中文翻译。不要移植旧固件的固定 root 密码、自动开启未配置的 Wi-Fi、删除 AdGuardHome 配置或替换安全补丁。
 - 测试 Actions 只上传日志和固件 artifact，不发布 Release，不清理历史。
 - 官方不支持直接从 23.05 跳升到 25.12；编译通过不等于刷机验证。先备份设置并准备恢复路径，不保留旧系统设置直接套用，完成针对 R3G 的实际启动、网络和插件验证后才考虑正式发布。
+- AdGuardHome 的 LuCI 页面改用 [MinimaxFlora/luci-app-adguardhome](https://github.com/MinimaxFlora/luci-app-adguardhome) 1.1.3，固定 1f4aeb655ec865c1c1ba6757d9bf396c2861aec1，由 adguardhome/apply.sh 接入。按维护者要求保留原版功能和在线更新方式，仅把 AdGuardHome 的默认用户名和密码设为 root / root。主程序仍来自官方 feed，去掉官方包自带的服务，避免两个服务争用。默认不启用，首次使用应立即修改密码。

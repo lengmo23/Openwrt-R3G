@@ -79,6 +79,8 @@ jobs:
           # Checks the OpenWrt and LuCI commits.
           bash "$src/fullcone/apply.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/fullcone-port.log"
           patch -d feeds/luci --batch --forward --fuzz=0 -p1 < "$src/mtk-sdk/luci-accel.patch"
+          bash "$src/adguardhome/apply.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/adguardhome.log"
+          ./scripts/feeds update -i packages luci
 
       - name: Prepare Go variants and install feeds
         run: |
@@ -196,6 +198,7 @@ jobs:
             test -x "$tree/$f"
             sh -n "$tree/$f"
           done
+          bash "$GITHUB_WORKSPACE/config/Openwrt/adguardhome/check.sh" "$tree"
           # Before the firewall, which reads what it writes.
           test -L "$tree/etc/rc.d/S18r3g-accel"
           test -L "$tree/etc/rc.d/S19firewall"
@@ -241,7 +244,7 @@ jobs:
           grep -F '"xiaomi,mi-router-3g"' "$RUNNER_TEMP/meta.json"
           for p in r3g-accel kmod-r3g-hnat kmod-mt7603 kmod-mt76x2 wpad-basic-mbedtls ppp-mod-pppoe luci-proto-ppp odhcp6c odhcpd-ipv6only luci-proto-ipv6 \
                    iperf3 tcpdump-mini conntrack ethtool firewall4 dnsmasq-full luci-base luci-mod-system luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn uhttpd rpcd ubi-utils fwtool mtd \
-                   luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-app-mosdns luci-app-ddns luci-app-upnp luci-app-socat luci-app-watchcat luci-app-wol \
+                   luci-app-package-manager luci-app-passwall luci-app-ssr-plus luci-app-adguardhome luci-i18n-adguardhome-zh-cn luci-app-mosdns luci-app-ddns luci-app-upnp luci-app-socat luci-app-watchcat luci-app-wol \
                    xray-core adguardhome mosdns sing-box hysteria chinadns-ng zerotier tailscale luci-app-tailscale-community luci-i18n-tailscale-community-zh-cn xl2tpd wireguard-tools luci-proto-wireguard kmod-wireguard kmod-nft-fullcone kmod-nft-offload \
                    kmod-usb-net-ipheth kmod-usb-net-rndis kmod-usb-net-cdc-ether kmod-usb-net-cdc-ncm usbmuxd libimobiledevice libimobiledevice-utils libusbmuxd libplist; do
             grep -E "^${p}[[:space:]]" "$mf" || { echo "::error::Missing package: $p"; exit 1; }
