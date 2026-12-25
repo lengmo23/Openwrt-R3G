@@ -62,6 +62,7 @@ packages() {
     test -z "$missing" || { echo "missing from manifest:" $missing; return 1; }
 }
 check 'package manifest' packages
+check 'AdGuard Home' bash "$cfg/adguardhome/check.sh" "$tree"
 
 root_hash() { awk -F: '$1=="root"{print $2}' "$tree/etc/shadow" | cmp -s - "$RUNNER_TEMP/root.hash"; }
 check 'shadow mode 600' test "$(stat -c %a "$tree/etc/shadow")" = 600

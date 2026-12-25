@@ -153,6 +153,7 @@ jobs:
           # Argon 3 includes its settings page, the old plugin owns the same files.
           rm -rf feeds/luci/themes/luci-theme-argon feeds/luci/applications/luci-app-argon-config /workdir/argon/.git
           cp -a /workdir/argon feeds/luci/themes/luci-theme-argon
+          bash "$GITHUB_WORKSPACE/config/lede/adguardhome/apply.sh" 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/adguardhome.log"
           ./scripts/feeds update -i packages luci
           ./scripts/feeds install -a 2>&1 | tee "$GITHUB_WORKSPACE/build-logs/install.log"
 
